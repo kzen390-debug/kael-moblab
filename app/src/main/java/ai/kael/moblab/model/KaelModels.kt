@@ -159,7 +159,16 @@ data class HotspotClientRecord(
     val interfaceName: String,
     val reachabilityState: String, // "REACHABLE", "STALE", "DELAY", "ACTIVE"
     val rttMs: Long?,
-    val observedTrafficNote: String
+    val observedTrafficNote: String,
+    val hostname: String? = null
+)
+
+data class HotspotInterfaceStatus(
+    val isHotspotActive: Boolean,
+    val activeHotspotInterfaces: List<String>,
+    val hotspotGatewayIp: String?,
+    val activeLanSubnetPrefix: String?,
+    val detectionMethod: String
 )
 
 data class InterfaceTrafficStat(
