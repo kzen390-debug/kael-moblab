@@ -18,20 +18,24 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
@@ -43,22 +47,23 @@ import java.util.Date
 import java.util.Locale
 import kotlin.math.roundToInt
 
-private val BgDark = Color(0xFF080C14)
-private val CardBg = Color(0xFF0F172A)
-private val CardBorder = Color(0xFF1E293B)
-private val KaelGold = Color(0xFFF59E0B)
-private val SignalEmerald = Color(0xFF10B981)
-private val CyberCyan = Color(0xFF06B6D4)
-private val AlertRed = Color(0xFFEF4444)
-private val TextPrimary = Color(0xFFF8FAFC)
-private val TextSecondary = Color(0xFF94A3B8)
+private val BgCanvas = Color(0xFF090D16)
+private val SurfaceCard = Color(0xFF111827)
+private val SurfaceElevated = Color(0xFF1E293B)
+private val StrokeSubtle = Color(0xFF263248)
+private val AccentAmber = Color(0xFFF59E0B)
+private val AccentEmerald = Color(0xFF10B981)
+private val AccentCyan = Color(0xFF06B6D4)
+private val AccentRed = Color(0xFFEF4444)
+private val TextHigh = Color(0xFFF8FAFC)
+private val TextMuted = Color(0xFF94A3B8)
 
-enum class KaelTab(val title: String) {
-    FIND_SIGNAL("FIND SIGNAL"),
-    SIGNAL_WIFI("SIGNAL & WI-FI"),
-    PACKET_HOTSPOT("PACKET & HOTSPOT"),
-    CAPABILITIES("CAPABILITIES"),
-    LAB_TOOLS("HARDWARE & TOOLS")
+enum class KaelNavTab(val label: String, val icon: ImageVector) {
+    SURVEY("Find Signal", Icons.Outlined.Radar),
+    RADIOS("Radios", Icons.Outlined.NetworkCell),
+    TRAFFIC("Traffic", Icons.Outlined.Security),
+    HARDWARE("Hardware", Icons.Outlined.Memory),
+    TOOLS("Tools", Icons.Outlined.Build)
 }
 
 class MainActivity : ComponentActivity() {
@@ -88,15 +93,16 @@ class MainActivity : ComponentActivity() {
         setContent {
             MaterialTheme(
                 colorScheme = darkColorScheme(
-                    background = BgDark,
-                    surface = CardBg,
-                    primary = KaelGold,
-                    secondary = SignalEmerald,
-                    onBackground = TextPrimary,
-                    onSurface = TextPrimary
+                    background = BgCanvas,
+                    surface = SurfaceCard,
+                    primary = AccentEmerald,
+                    secondary = AccentAmber,
+                    tertiary = AccentCyan,
+                    onBackground = TextHigh,
+                    onSurface = TextHigh
                 )
             ) {
-                KaelMobLabApp(
+                KaelMobLabRoot(
                     capabilityEngine = capabilityEngine,
                     cellularCollector = cellularCollector,
                     wifiCollector = wifiCollector,
@@ -117,8 +123,9 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun KaelMobLabApp(
+fun KaelMobLabRoot(
     capabilityEngine: DeviceCapabilityEngine,
     cellularCollector: CellularSignalCollector,
     wifiCollector: WifiScannerCollector,
@@ -131,7 +138,7 @@ fun KaelMobLabApp(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    var currentTab by remember { mutableStateOf(KaelTab.FIND_SIGNAL) }
+    var currentTab by remember { mutableStateOf(KaelNavTab.SURVEY) }
     var capabilities by remember { mutableStateOf(capabilityEngine.inspectAllCapabilities()) }
     var cellSnap by remember { mutableStateOf(cellularCollector.collectSnapshot()) }
     var wifiSnap by remember { mutableStateOf(wifiCollector.collectSnapshot(false)) }
@@ -150,7 +157,6 @@ fun KaelMobLabApp(
     var statusBanner by remember { mutableStateOf<String?>(null) }
     var spotLabelInput by remember { mutableStateOf("Spot #1") }
 
-    // Hotspot & Packet Lab states
     val packetFlows by KaelVpnPacketService.flows.collectAsState()
     var vpnActive by remember { mutableStateOf(KaelVpnPacketService.isRunning.get()) }
     var hotspotClients by remember { mutableStateOf<List<HotspotClientRecord>>(emptyList()) }
@@ -183,7 +189,6 @@ fun KaelMobLabApp(
         }
     }
 
-    // Request core runtime permissions on first load & run initial latency check
     LaunchedEffect(Unit) {
         val perms = mutableListOf(
             Manifest.permission.READ_PHONE_STATE,
@@ -206,7 +211,6 @@ fun KaelMobLabApp(
         recommendation = intelligenceEngine.generateRecommendation(cellSnap, wifiSnap, netPerf, surveyPoints)
     }
 
-    // Periodic live telemetry loop (every 3 seconds)
     LaunchedEffect(Unit) {
         while (true) {
             delay(3000)
@@ -221,35 +225,46 @@ fun KaelMobLabApp(
     }
 
     Scaffold(
-        containerColor = BgDark,
+        containerColor = BgCanvas,
         topBar = {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(CardBg)
-                    .padding(horizontal = 14.dp, vertical = 10.dp)
+            Surface(
+                color = SurfaceCard,
+                tonalElevation = 2.dp
             ) {
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column {
-                        Text(
-                            text = "KAEL MOBLAB",
-                            color = KaelGold,
-                            fontSize = 16.sp,
-                            fontWeight = FontWeight.Bold,
-                            fontFamily = FontFamily.Monospace
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(10.dp)
+                                .clip(CircleShape)
+                                .background(if (vpnActive) AccentCyan else AccentEmerald)
                         )
-                        Text(
-                            text = "Understand Your Signal. Master Your Network.",
-                            color = TextSecondary,
-                            fontSize = 11.sp,
-                            fontFamily = FontFamily.Monospace
-                        )
+                        Column {
+                            Text(
+                                text = "KAEL MobLab",
+                                color = TextHigh,
+                                fontSize = 17.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = "${netPerf?.activeTransport ?: "PROBING"} • ${cellSnap.activeOperator}",
+                                color = TextMuted,
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace
+                            )
+                        }
                     }
-                    TextButton(
+
+                    FilledTonalButton(
                         onClick = {
                             val perms = mutableListOf(
                                 Manifest.permission.READ_PHONE_STATE,
@@ -260,45 +275,39 @@ fun KaelMobLabApp(
                                 perms.add(Manifest.permission.BLUETOOTH_CONNECT)
                             }
                             permLauncher.launch(perms.toTypedArray())
-                        }
+                        },
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        colors = ButtonDefaults.filledTonalButtonColors(
+                            containerColor = SurfaceElevated,
+                            contentColor = AccentCyan
+                        )
                     ) {
-                        Text("PERMS / SYNC", color = CyberCyan, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+                        Icon(Icons.Outlined.Refresh, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Sync", fontSize = 12.sp)
                     }
                 }
-
-                Spacer(modifier = Modifier.height(8.dp))
-
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    KaelTab.entries.forEach { tab ->
-                        val selected = tab == currentTab
-                        Box(
-                            modifier = Modifier
-                                .background(
-                                    if (selected) KaelGold.copy(alpha = 0.18f) else BgDark,
-                                    RoundedCornerShape(4.dp)
-                                )
-                                .border(
-                                    1.dp,
-                                    if (selected) KaelGold else CardBorder,
-                                    RoundedCornerShape(4.dp)
-                                )
-                                .clickable { currentTab = tab }
-                                .padding(horizontal = 10.dp, vertical = 6.dp)
-                        ) {
-                            Text(
-                                text = tab.title,
-                                color = if (selected) KaelGold else TextSecondary,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold,
-                                fontFamily = FontFamily.Monospace
-                            )
-                        }
-                    }
+            }
+        },
+        bottomBar = {
+            NavigationBar(
+                containerColor = SurfaceCard,
+                tonalElevation = 4.dp
+            ) {
+                KaelNavTab.entries.forEach { tab ->
+                    NavigationBarItem(
+                        selected = currentTab == tab,
+                        onClick = { currentTab = tab },
+                        icon = { Icon(tab.icon, contentDescription = tab.label, modifier = Modifier.size(20.dp)) },
+                        label = { Text(tab.label, fontSize = 11.sp, maxLines = 1) },
+                        colors = NavigationBarItemDefaults.colors(
+                            selectedIconColor = AccentEmerald,
+                            selectedTextColor = AccentEmerald,
+                            indicatorColor = AccentEmerald.copy(alpha = 0.14f),
+                            unselectedIconColor = TextMuted,
+                            unselectedTextColor = TextMuted
+                        )
+                    )
                 }
             }
         }
@@ -309,7 +318,7 @@ fun KaelMobLabApp(
                 .padding(innerPadding)
         ) {
             when (currentTab) {
-                KaelTab.FIND_SIGNAL -> FindBetterSignalScreen(
+                KaelNavTab.SURVEY -> FindBetterSignalView(
                     cellSnap = cellSnap,
                     wifiSnap = wifiSnap,
                     bleDevices = bleDevices,
@@ -324,7 +333,7 @@ fun KaelMobLabApp(
                     onStartSurvey = { includeSpeedTest ->
                         scope.launch {
                             isRunningSurvey = true
-                            statusBanner = "Sampling radios, GPS & internet RTT..."
+                            statusBanner = "Measuring radios, GPS & TCP/443 RTT..."
                             cellSnap = cellularCollector.collectSnapshot()
                             wifiSnap = wifiCollector.collectSnapshot(true)
                             bleCollector.startBleScan()
@@ -365,18 +374,18 @@ fun KaelMobLabApp(
                             surveyPoints = updated
                             spotLabelInput = "Spot #${updated.size + 1}"
                             recommendation = intelligenceEngine.generateRecommendation(cellSnap, wifiSnap, perf, updated)
-                            statusBanner = "Recorded ${newPoint.label} (${perf.activeTransport} • RTT ${perf.latencyMs?.roundToInt() ?: -1} ms)"
+                            statusBanner = "Logged ${newPoint.label} • RTT ${perf.latencyMs?.roundToInt() ?: -1} ms"
                             isRunningSurvey = false
                         }
                     },
                     onViewSignalMap = { showSignalMapModal = true },
                     onSaveSurvey = {
                         val file = saveSurveyReportToFile(context, cellSnap, wifiSnap, netPerf, recommendation, surveyPoints)
-                        statusBanner = "Saved JSON report: ${file.absolutePath}"
+                        statusBanner = "Exported: ${file.name}"
                     }
                 )
 
-                KaelTab.SIGNAL_WIFI -> SignalAndWifiDetailScreen(
+                KaelNavTab.RADIOS -> RadiosDetailView(
                     cellSnap = cellSnap,
                     wifiSnap = wifiSnap,
                     bleDevices = bleDevices,
@@ -395,7 +404,7 @@ fun KaelMobLabApp(
                     }
                 )
 
-                KaelTab.PACKET_HOTSPOT -> PacketAndHotspotScreen(
+                KaelNavTab.TRAFFIC -> PacketAndHotspotView(
                     vpnActive = vpnActive,
                     packetFlows = packetFlows,
                     hotspotClients = hotspotClients,
@@ -433,12 +442,12 @@ fun KaelMobLabApp(
                     }
                 )
 
-                KaelTab.CAPABILITIES -> DeviceCapabilitiesScreen(
+                KaelNavTab.HARDWARE -> DeviceCapabilitiesView(
                     capabilities = capabilities,
                     onReinspect = { capabilities = capabilityEngine.inspectAllCapabilities() }
                 )
 
-                KaelTab.LAB_TOOLS -> SensorsUsbAndToolkitScreen(
+                KaelNavTab.TOOLS -> SensorsUsbAndToolkitView(
                     sensorSnap = sensorSnap,
                     usbDevices = usbDevices,
                     netPerf = netPerf
@@ -446,7 +455,7 @@ fun KaelMobLabApp(
             }
 
             if (showSignalMapModal) {
-                SignalMapDialog(
+                SignalMapModal(
                     surveyPoints = surveyPoints,
                     onDismiss = { showSignalMapModal = false }
                 )
@@ -456,7 +465,7 @@ fun KaelMobLabApp(
 }
 
 @Composable
-fun FindBetterSignalScreen(
+fun FindBetterSignalView(
     cellSnap: CellularSnapshot,
     wifiSnap: WifiSnapshot,
     bleDevices: List<BleDeviceItem>,
@@ -475,62 +484,108 @@ fun FindBetterSignalScreen(
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
-            .padding(12.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         item {
-            TerminalCard(title = "KAEL SIGNAL INTELLIGENCE // CONNECTION STATUS") {
+            SectionCard(title = "CONNECTION STATUS", badge = netPerf?.activeTransport ?: "IDLE") {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    // SIM 1 Column
+                    // SIM 1 Card
                     Column(
                         modifier = Modifier
                             .weight(1f)
-                            .background(BgDark, RoundedCornerShape(4.dp))
-                            .border(1.dp, CardBorder, RoundedCornerShape(4.dp))
-                            .padding(10.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(BgCanvas)
+                            .border(1.dp, StrokeSubtle, RoundedCornerShape(10.dp))
+                            .padding(12.dp)
                     ) {
-                        Text("SIM 1 (${cellSnap.activeOperator})", color = KaelGold, fontSize = 12.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
-                        Spacer(modifier = Modifier.height(4.dp))
-                        MetricRow("Tech", cellSnap.networkTypeLabel)
-                        MetricRow("RSRP", cellSnap.primaryRsrpDbm?.let { "$it dBm" } ?: "N/A")
-                        MetricRow("RSRQ", cellSnap.primaryRsrqDb?.let { "$it dB" } ?: "N/A")
-                        MetricRow("SINR", cellSnap.primarySinrDb?.let { "$it dB" } ?: "N/A")
-                        MetricRow("Score", "${recommendation.cellularPillar.compositeScore}/100")
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("SIM 1", color = AccentAmber, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            PillBadge(text = cellSnap.networkTypeLabel, color = AccentAmber)
+                        }
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = cellSnap.primaryRsrpDbm?.let { "$it dBm" } ?: "N/A",
+                            color = TextHigh,
+                            fontSize = 20.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = FontFamily.Monospace
+                        )
+                        Text("RSRP • ${cellSnap.activeOperator}", color = TextMuted, fontSize = 11.sp)
+                        Spacer(modifier = Modifier.height(8.dp))
+                        SignalProgressBar(
+                            score = recommendation.cellularPillar.radioQualityScore,
+                            color = AccentAmber
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+                        KVRow("RSRQ", cellSnap.primaryRsrqDb?.let { "$it dB" } ?: "N/A")
+                        KVRow("SINR", cellSnap.primarySinrDb?.let { "$it dB" } ?: "N/A")
+                        KVRow("Index", "${recommendation.cellularPillar.compositeScore}/100")
                     }
 
-                    // WIFI Column
+                    // Wi-Fi Card
                     Column(
                         modifier = Modifier
                             .weight(1f)
-                            .background(BgDark, RoundedCornerShape(4.dp))
-                            .border(1.dp, CardBorder, RoundedCornerShape(4.dp))
-                            .padding(10.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(BgCanvas)
+                            .border(1.dp, StrokeSubtle, RoundedCornerShape(10.dp))
+                            .padding(12.dp)
                     ) {
-                        Text("WIFI (${wifiSnap.currentSsid})", color = SignalEmerald, fontSize = 12.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
-                        Spacer(modifier = Modifier.height(4.dp))
-                        MetricRow("Band", wifiSnap.bandLabel)
-                        MetricRow("RSSI", wifiSnap.rssiDbm?.let { "$it dBm" } ?: "N/A")
-                        MetricRow("Link", wifiSnap.linkSpeedMbps?.let { "$it Mbps" } ?: "N/A")
-                        MetricRow("APs Seen", "${wifiSnap.nearbyAps.size}")
-                        MetricRow("Score", "${recommendation.wifiPillar.compositeScore}/100")
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("WI-FI", color = AccentEmerald, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            PillBadge(text = wifiSnap.bandLabel, color = AccentEmerald)
+                        }
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = wifiSnap.rssiDbm?.let { "$it dBm" } ?: "N/A",
+                            color = TextHigh,
+                            fontSize = 20.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = FontFamily.Monospace
+                        )
+                        Text(
+                            text = "RSSI • ${wifiSnap.currentSsid}",
+                            color = TextMuted,
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                        SignalProgressBar(
+                            score = recommendation.wifiPillar.radioQualityScore,
+                            color = AccentEmerald
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+                        KVRow("Link", wifiSnap.linkSpeedMbps?.let { "$it Mbps" } ?: "N/A")
+                        KVRow("APs", "${wifiSnap.nearbyAps.size}")
+                        KVRow("Index", "${recommendation.wifiPillar.compositeScore}/100")
                     }
                 }
             }
         }
 
         item {
-            TerminalCard(title = "SIGNAL SURVEY") {
+            SectionCard(title = "SIGNAL SURVEY", badge = "${surveyPoints.size} SPOTS") {
                 OutlinedTextField(
                     value = spotLabelInput,
                     onValueChange = onSpotLabelChange,
-                    label = { Text("Location / Room Tag", fontFamily = FontFamily.Monospace, fontSize = 11.sp) },
+                    label = { Text("Location / Room Label", fontSize = 12.sp) },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
-                Spacer(modifier = Modifier.height(8.dp))
+                Spacer(modifier = Modifier.height(10.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -538,86 +593,108 @@ fun FindBetterSignalScreen(
                     Button(
                         onClick = { onStartSurvey(false) },
                         enabled = !isRunningSurvey,
-                        colors = ButtonDefaults.buttonColors(containerColor = KaelGold, contentColor = BgDark),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = AccentEmerald,
+                            contentColor = BgCanvas
+                        ),
+                        shape = RoundedCornerShape(8.dp),
                         modifier = Modifier.weight(1f)
                     ) {
                         Text(
-                            text = if (isRunningSurvey) "SAMPLING..." else "[ Start Location Survey ]",
-                            fontFamily = FontFamily.Monospace,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 12.sp
+                            text = if (isRunningSurvey) "Sampling..." else "Start Location Survey",
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 13.sp
                         )
                     }
                     OutlinedButton(
                         onClick = { onStartSurvey(true) },
-                        enabled = !isRunningSurvey
+                        enabled = !isRunningSurvey,
+                        shape = RoundedCornerShape(8.dp)
                     ) {
-                        Text("+256KB SPEED", color = CyberCyan, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
+                        Text("+ Throughput", color = AccentCyan, fontSize = 12.sp)
                     }
                 }
 
                 if (statusBanner != null) {
-                    Spacer(modifier = Modifier.height(6.dp))
-                    Text(statusBanner, color = CyberCyan, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        text = statusBanner,
+                        color = AccentCyan,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace
+                    )
                 }
 
-                Spacer(modifier = Modifier.height(8.dp))
-                MetricRow("Cellular measurements", "${cellSnap.networkTypeLabel} | RSRP: ${cellSnap.primaryRsrpDbm ?: "N/A"} dBm")
-                MetricRow("Wi-Fi measurements", "${wifiSnap.bandLabel} | RSSI: ${wifiSnap.rssiDbm ?: "N/A"} dBm | ${wifiSnap.nearbyAps.size} APs")
-                MetricRow("Bluetooth measurements", "${bleDevices.size} BLE peripheral(s) in range")
-                MetricRow("GPS Coordinates", if (sensorSnap.latitude != null) "${"%.5f".format(sensorSnap.latitude)}, ${"%.5f".format(sensorSnap.longitude)} (±${sensorSnap.gpsAccuracyM?.roundToInt()}m)" else "Indoor / Manual Tag")
-                MetricRow(
+                Spacer(modifier = Modifier.height(10.dp))
+                KVRow("Cellular reading", "${cellSnap.networkTypeLabel} (${cellSnap.primaryRsrpDbm ?: "N/A"} dBm)")
+                KVRow("Wi-Fi reading", "${wifiSnap.bandLabel} (${wifiSnap.rssiDbm ?: "N/A"} dBm • ${wifiSnap.nearbyAps.size} APs)")
+                KVRow("Bluetooth BLE", "${bleDevices.size} peripheral(s) detected")
+                KVRow(
+                    "GPS Coordinates",
+                    if (sensorSnap.latitude != null) "${"%.5f".format(sensorSnap.latitude)}, ${"%.5f".format(sensorSnap.longitude)} (±${sensorSnap.gpsAccuracyM?.roundToInt()}m)" else "Indoor / Manual Label"
+                )
+                KVRow(
                     "Latency / Jitter / Loss",
                     "${netPerf?.latencyMs?.roundToInt() ?: "N/A"} ms / ${netPerf?.jitterMs?.roundToInt() ?: "N/A"} ms / ${netPerf?.packetLossPercent?.roundToInt() ?: 0}%"
                 )
-                MetricRow(
-                    "DNS / HTTPS / Throughput",
-                    "DNS ${netPerf?.dnsLookupMs?.roundToInt() ?: "N/A"} ms | HTTPS ${netPerf?.httpsHandshakeMs?.roundToInt() ?: "N/A"} ms | ${netPerf?.downloadMbps?.let { "%.1f Mbps".format(it) } ?: "Untested"}"
+                KVRow(
+                    "DNS / HTTPS / Speed",
+                    "DNS ${netPerf?.dnsLookupMs?.roundToInt() ?: "N/A"} ms • HTTPS ${netPerf?.httpsHandshakeMs?.roundToInt() ?: "N/A"} ms • ${netPerf?.downloadMbps?.let { "%.1f Mbps".format(it) } ?: "Not run"}"
                 )
             }
         }
 
         item {
-            TerminalCard(title = "RECOMMENDATIONS (4-PILLAR INTELLIGENCE ENGINE)") {
-                MetricRow("Best measured connection", recommendation.bestMeasuredConnection)
-                MetricRow("Most stable location", recommendation.mostStableLocation)
-                MetricRow("Lowest latency", recommendation.lowestLatencySummary)
-                MetricRow("Best measured throughput", recommendation.bestThroughputSummary)
+            SectionCard(title = "RECOMMENDATIONS", badge = "4-PILLAR ENGINE") {
+                KVRow("Best measured connection", recommendation.bestMeasuredConnection)
+                KVRow("Most stable location", recommendation.mostStableLocation)
+                KVRow("Lowest latency", recommendation.lowestLatencySummary)
+                KVRow("Best measured throughput", recommendation.bestThroughputSummary)
 
-                Spacer(modifier = Modifier.height(8.dp))
-                Text("4-PILLAR BREAKDOWN (CELLULAR vs WI-FI):", color = KaelGold, fontSize = 11.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
-                MetricRow("1. Radio Quality (30%)", "Cell ${recommendation.cellularPillar.radioQualityScore}/100 | Wi-Fi ${recommendation.wifiPillar.radioQualityScore}/100")
-                MetricRow("2. Internet Perf (40%)", "Cell ${recommendation.cellularPillar.internetPerformanceScore}/100 | Wi-Fi ${recommendation.wifiPillar.internetPerformanceScore}/100")
-                MetricRow("3. Stability (20%)", "Cell ${recommendation.cellularPillar.stabilityScore}/100 | Wi-Fi ${recommendation.wifiPillar.stabilityScore}/100")
-                MetricRow("4. Confidence (10%)", "Cell ${recommendation.cellularPillar.confidenceScore}/100 | Wi-Fi ${recommendation.wifiPillar.confidenceScore}/100")
+                Spacer(modifier = Modifier.height(10.dp))
+                HorizontalDivider(color = StrokeSubtle)
+                Spacer(modifier = Modifier.height(10.dp))
 
-                Spacer(modifier = Modifier.height(8.dp))
-                Text("REASONING:", color = SignalEmerald, fontSize = 11.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
-                Text(recommendation.primaryReasoning, color = TextPrimary, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
+                Text("4-Pillar Comparison (Cellular vs Wi-Fi)", color = AccentAmber, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                Spacer(modifier = Modifier.height(4.dp))
+                KVRow("Radio Quality (30%)", "Cell ${recommendation.cellularPillar.radioQualityScore} vs Wi-Fi ${recommendation.wifiPillar.radioQualityScore}")
+                KVRow("Internet Performance (40%)", "Cell ${recommendation.cellularPillar.internetPerformanceScore} vs Wi-Fi ${recommendation.wifiPillar.internetPerformanceScore}")
+                KVRow("Stability (20%)", "Cell ${recommendation.cellularPillar.stabilityScore} vs Wi-Fi ${recommendation.wifiPillar.stabilityScore}")
+                KVRow("Confidence (10%)", "Cell ${recommendation.cellularPillar.confidenceScore} vs Wi-Fi ${recommendation.wifiPillar.confidenceScore}")
+
+                Spacer(modifier = Modifier.height(10.dp))
+                Text(
+                    text = recommendation.primaryReasoning,
+                    color = TextHigh,
+                    fontSize = 12.sp,
+                    lineHeight = 17.sp
+                )
 
                 if (recommendation.actionableSteps.isNotEmpty()) {
-                    Spacer(modifier = Modifier.height(6.dp))
+                    Spacer(modifier = Modifier.height(8.dp))
                     recommendation.actionableSteps.forEach { step ->
-                        Text("• $step", color = TextSecondary, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+                        Text("• $step", color = TextMuted, fontSize = 11.sp)
                     }
                 }
 
-                Spacer(modifier = Modifier.height(10.dp))
+                Spacer(modifier = Modifier.height(12.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     OutlinedButton(
                         onClick = onViewSignalMap,
+                        shape = RoundedCornerShape(8.dp),
                         modifier = Modifier.weight(1f)
                     ) {
-                        Text("[ View Signal Map (${surveyPoints.size}) ]", color = SignalEmerald, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
+                        Text("View Signal Map (${surveyPoints.size})", color = AccentEmerald, fontSize = 12.sp)
                     }
                     OutlinedButton(
                         onClick = onSaveSurvey,
+                        shape = RoundedCornerShape(8.dp),
                         modifier = Modifier.weight(1f)
                     ) {
-                        Text("[ Save Survey ]", color = KaelGold, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
+                        Text("Save Survey", color = AccentAmber, fontSize = 12.sp)
                     }
                 }
             }
@@ -626,7 +703,7 @@ fun FindBetterSignalScreen(
 }
 
 @Composable
-fun SignalAndWifiDetailScreen(
+fun RadiosDetailView(
     cellSnap: CellularSnapshot,
     wifiSnap: WifiSnapshot,
     bleDevices: List<BleDeviceItem>,
@@ -636,74 +713,84 @@ fun SignalAndWifiDetailScreen(
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
-            .padding(12.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         item {
-            TerminalCard(title = "KAEL SIGNAL // CELLULAR & SIM TELEMETRY") {
+            SectionCard(title = "CELLULAR & SIM TELEMETRY", badge = cellSnap.networkTypeLabel) {
                 cellSnap.simReadings.forEach { sim ->
                     Text(
-                        "SLOT ${sim.slotIndex}: ${sim.carrierName} [${sim.networkTech}]",
-                        color = KaelGold,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold,
-                        fontFamily = FontFamily.Monospace
+                        "SIM Slot ${sim.slotIndex} • ${sim.carrierName} (${sim.networkTech})",
+                        color = AccentAmber,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold
                     )
-                    MetricRow("RSRP / RSRQ", "${sim.rsrpDbm ?: "N/A"} dBm / ${sim.rsrqDb ?: "N/A"} dB")
-                    MetricRow("SINR / RSSI", "${sim.sinrDb ?: "N/A"} dB / ${sim.rssiDbm ?: "N/A"} dBm")
-                    MetricRow("Serving Cell", sim.cellIdentitySummary)
-                    Spacer(modifier = Modifier.height(6.dp))
+                    Spacer(modifier = Modifier.height(4.dp))
+                    KVRow("RSRP / RSRQ", "${sim.rsrpDbm ?: "N/A"} dBm / ${sim.rsrqDb ?: "N/A"} dB")
+                    KVRow("SINR / RSSI", "${sim.sinrDb ?: "N/A"} dB / ${sim.rssiDbm ?: "N/A"} dBm")
+                    KVRow("Cell Identity", sim.cellIdentitySummary)
+                    Spacer(modifier = Modifier.height(8.dp))
                 }
-                Text(cellSnap.limitationNote, color = TextSecondary, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
-                Spacer(modifier = Modifier.height(6.dp))
-                OutlinedButton(onClick = onOpenCellularSettings) {
-                    Text("OPEN ANDROID CELLULAR NETWORK SETTINGS", color = CyberCyan, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+                Text(cellSnap.limitationNote, color = TextMuted, fontSize = 11.sp)
+                Spacer(modifier = Modifier.height(8.dp))
+                OutlinedButton(
+                    onClick = onOpenCellularSettings,
+                    shape = RoundedCornerShape(8.dp)
+                ) {
+                    Text("Open Android Cellular Settings", color = AccentCyan, fontSize = 12.sp)
                 }
             }
         }
 
         item {
-            TerminalCard(title = "KAEL WI-FI // CHANNEL & COVERAGE ANALYZER") {
+            SectionCard(title = "WI-FI SPECTRUM & ACCESS POINTS", badge = "${wifiSnap.nearbyAps.size} APs") {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(wifiSnap.channelCongestionEstimate, color = SignalEmerald, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+                    Text(wifiSnap.channelCongestionEstimate, color = AccentEmerald, fontSize = 12.sp)
                     TextButton(onClick = onRefreshScan) {
-                        Text("RESCAN", color = KaelGold, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+                        Text("Rescan", color = AccentAmber, fontSize = 12.sp)
                     }
                 }
-                MetricRow("Connected SSID / BSSID", "${wifiSnap.currentSsid} (${wifiSnap.currentBssid})")
-                MetricRow("Local IP / Gateway", "${wifiSnap.ipAddress} / GW ${wifiSnap.gatewayIp}")
-                MetricRow("Security Posture", wifiSnap.securityPosture)
-                Text(wifiSnap.scanThrottledNote, color = TextSecondary, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+                KVRow("Connected SSID / BSSID", "${wifiSnap.currentSsid} (${wifiSnap.currentBssid})")
+                KVRow("IP / Gateway", "${wifiSnap.ipAddress} / ${wifiSnap.gatewayIp}")
+                KVRow("Encryption", wifiSnap.securityPosture)
+                Text(wifiSnap.scanThrottledNote, color = TextMuted, fontSize = 11.sp)
                 Spacer(modifier = Modifier.height(8.dp))
 
                 wifiSnap.nearbyAps.take(15).forEach { ap ->
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(vertical = 3.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween
+                            .padding(vertical = 4.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text("${ap.ssid} (CH ${ap.channelNumber} • ${ap.bandLabel})", color = TextPrimary, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
-                            Text("${ap.bssid} • ${ap.securitySummary}", color = TextSecondary, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+                            Text("${ap.ssid} • CH ${ap.channelNumber} (${ap.bandLabel})", color = TextHigh, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                            Text("${ap.bssid} • ${ap.securitySummary}", color = TextMuted, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
                         }
-                        Text("${ap.rssiDbm} dBm", color = if (ap.rssiDbm >= -67) SignalEmerald else KaelGold, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+                        Text(
+                            "${ap.rssiDbm} dBm",
+                            color = if (ap.rssiDbm >= -67) AccentEmerald else AccentAmber,
+                            fontSize = 12.sp,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.SemiBold
+                        )
                     }
                 }
             }
         }
 
         item {
-            TerminalCard(title = "KAEL LINK // BLUETOOTH & BLE PERIPHERALS (${bleDevices.size})") {
+            SectionCard(title = "BLUETOOTH LOW ENERGY (BLE)", badge = "${bleDevices.size} SEEN") {
                 if (bleDevices.isEmpty()) {
-                    Text("No BLE advertisements captured yet. Tap RESCAN to poll BLE.", color = TextSecondary, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+                    Text("No BLE advertisements captured yet. Tap Rescan above to poll BLE.", color = TextMuted, fontSize = 12.sp)
                 } else {
-                    bleDevices.take(12).forEach { dev ->
-                        MetricRow("${dev.name} [${dev.address}]", "${dev.rssiDbm} dBm")
+                    bleDevices.take(15).forEach { dev ->
+                        KVRow("${dev.name} (${dev.address})", "${dev.rssiDbm} dBm")
                     }
                 }
             }
@@ -712,7 +799,7 @@ fun SignalAndWifiDetailScreen(
 }
 
 @Composable
-fun PacketAndHotspotScreen(
+fun PacketAndHotspotView(
     vpnActive: Boolean,
     packetFlows: List<PacketFlowRecord>,
     hotspotClients: List<HotspotClientRecord>,
@@ -724,50 +811,56 @@ fun PacketAndHotspotScreen(
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
-            .padding(12.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         item {
-            TerminalCard(title = "KAEL PACKET LAB // LOCAL PHONE TRAFFIC (VpnService)") {
+            SectionCard(
+                title = "LOCAL PHONE TRAFFIC INSPECTOR (VpnService)",
+                badge = if (vpnActive) "CAPTURING" else "STANDBY"
+            ) {
                 Text(
-                    "Captures IPv4 packet headers, UDP/53 DNS queries, and TCP/443 TLS ClientHello SNI hostnames generated by this phone on Wi-Fi or Cellular. Does not decrypt HTTPS payloads.",
-                    color = TextSecondary,
-                    fontSize = 11.sp,
-                    fontFamily = FontFamily.Monospace
+                    "Inspects IPv4 packet headers, UDP/53 DNS domain queries, and TCP/443 TLS ClientHello SNI hostnames generated by this phone on Wi-Fi or Cellular.",
+                    color = TextMuted,
+                    fontSize = 12.sp
                 )
-                Spacer(modifier = Modifier.height(8.dp))
+                Spacer(modifier = Modifier.height(10.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(
                         onClick = onToggleVpn,
+                        shape = RoundedCornerShape(8.dp),
                         colors = ButtonDefaults.buttonColors(
-                            containerColor = if (vpnActive) AlertRed else SignalEmerald,
-                            contentColor = BgDark
+                            containerColor = if (vpnActive) AccentRed else AccentEmerald,
+                            contentColor = BgCanvas
                         )
                     ) {
                         Text(
-                            if (vpnActive) "[ STOP VPN CAPTURE ]" else "[ START LOCAL VPN CAPTURE ]",
-                            fontFamily = FontFamily.Monospace,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 11.sp
+                            if (vpnActive) "Stop VPN Capture" else "Start Local VPN Capture",
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 12.sp
                         )
                     }
-                    OutlinedButton(onClick = onClearFlows) {
-                        Text("CLEAR (${packetFlows.size})", color = TextSecondary, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
+                    OutlinedButton(
+                        onClick = onClearFlows,
+                        shape = RoundedCornerShape(8.dp)
+                    ) {
+                        Text("Clear (${packetFlows.size})", color = TextMuted, fontSize = 12.sp)
                     }
                 }
-                Spacer(modifier = Modifier.height(8.dp))
+                Spacer(modifier = Modifier.height(10.dp))
                 if (packetFlows.isEmpty()) {
-                    Text("No packets captured in current session.", color = TextSecondary, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+                    Text("No packets captured in current session.", color = TextMuted, fontSize = 12.sp)
                 } else {
                     packetFlows.take(25).forEach { flow ->
                         val meta = flow.dnsQueryDomain?.let { "DNS: $it" }
                             ?: flow.tlsSniHostname?.let { "SNI: $it" }
                             ?: "${flow.packetBytes} B"
                         Text(
-                            "[${flow.protocol}] ${flow.sourceIp}:${flow.sourcePort} -> ${flow.destIp}:${flow.destPort} | $meta",
-                            color = CyberCyan,
-                            fontSize = 10.sp,
-                            fontFamily = FontFamily.Monospace
+                            "[${flow.protocol}] ${flow.sourceIp}:${flow.sourcePort} → ${flow.destIp}:${flow.destPort} • $meta",
+                            color = AccentCyan,
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                            modifier = Modifier.padding(vertical = 2.dp)
                         )
                     }
                 }
@@ -775,43 +868,62 @@ fun PacketAndHotspotScreen(
         }
 
         item {
-            TerminalCard(title = "HOTSPOT & SUBNET CLIENT MONITOR (ARP / NEIGHBORS)") {
+            SectionCard(
+                title = "HOTSPOT & SUBNET CLIENTS",
+                badge = "${hotspotClients.size} PEERS"
+            ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("Connected Hotspot Clients & Subnet Peers", color = KaelGold, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+                    Text("Connected Hotspot Devices & Subnet Neighbors", color = AccentAmber, fontSize = 12.sp, fontWeight = FontWeight.Medium)
                     TextButton(onClick = onRefreshHotspot) {
-                        Text("REFRESH", color = CyberCyan, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+                        Text("Refresh", color = AccentCyan, fontSize = 12.sp)
                     }
                 }
                 Text(
-                    "Android OS Note: Unrooted Android routes tethered hotspot client traffic in kernel ip_forward outside VpnService. KAEL inspects connected hotspot client IPs/states via ip neigh & /proc/net/arp and tracks tethered interface RX/TX volume below.",
-                    color = TextSecondary,
-                    fontSize = 10.sp,
-                    fontFamily = FontFamily.Monospace
+                    "Unrooted Android forwards tethered hotspot client packets in kernel ip_forward outside VpnService. KAEL enumerates connected hotspot clients via ip neigh & /proc/net/arp and tracks tethered interface RX/TX bytes below.",
+                    color = TextMuted,
+                    fontSize = 11.sp
                 )
-                Spacer(modifier = Modifier.height(6.dp))
+                Spacer(modifier = Modifier.height(8.dp))
                 if (hotspotClients.isEmpty()) {
-                    Text("No active hotspot or LAN neighbor entries returned by kernel.", color = TextSecondary, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+                    Text("No active hotspot or LAN neighbor entries returned by kernel.", color = TextMuted, fontSize = 12.sp)
                 } else {
                     hotspotClients.forEach { client ->
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(vertical = 4.dp)
-                                .background(BgDark, RoundedCornerShape(4.dp))
-                                .padding(8.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(BgCanvas)
+                                .border(1.dp, StrokeSubtle, RoundedCornerShape(8.dp))
+                                .padding(10.dp)
                         ) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween
                             ) {
-                                Text("${client.ipAddress} (${client.interfaceName})", color = SignalEmerald, fontSize = 12.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
-                                Text("${client.reachabilityState} ${client.rttMs?.let { "• ${it}ms" } ?: ""}", color = KaelGold, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+                                Text(
+                                    "${client.ipAddress} (${client.interfaceName})",
+                                    color = AccentEmerald,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontFamily = FontFamily.Monospace
+                                )
+                                Text(
+                                    "${client.reachabilityState}${client.rttMs?.let { " • ${it}ms" } ?: ""}",
+                                    color = AccentAmber,
+                                    fontSize = 11.sp,
+                                    fontFamily = FontFamily.Monospace
+                                )
                             }
-                            Text("MAC: ${client.macAddress} | ${client.observedTrafficNote}", color = TextSecondary, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+                            Text(
+                                "MAC: ${client.macAddress} • ${client.observedTrafficNote}",
+                                color = TextMuted,
+                                fontSize = 11.sp
+                            )
                         }
                     }
                 }
@@ -819,12 +931,12 @@ fun PacketAndHotspotScreen(
         }
 
         item {
-            TerminalCard(title = "INTERFACE TRAFFIC COUNTERS (/proc/net/dev)") {
+            SectionCard(title = "INTERFACE TRAFFIC COUNTERS", badge = "/proc/net/dev") {
                 if (ifaceStats.isEmpty()) {
-                    Text("Interface counters restricted by OS SELinux policy on this Android build.", color = TextSecondary, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+                    Text("Interface counters restricted by SELinux on this Android build.", color = TextMuted, fontSize = 12.sp)
                 } else {
                     ifaceStats.forEach { stat ->
-                        MetricRow(
+                        KVRow(
                             "${stat.interfaceName} (${stat.roleLabel})",
                             "RX ${formatBytes(stat.rxBytes)} / TX ${formatBytes(stat.txBytes)}"
                         )
@@ -836,15 +948,15 @@ fun PacketAndHotspotScreen(
 }
 
 @Composable
-fun DeviceCapabilitiesScreen(
+fun DeviceCapabilitiesView(
     capabilities: List<HardwareCapabilityItem>,
     onReinspect: () -> Unit
 ) {
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
-            .padding(12.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp)
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         item {
             Row(
@@ -853,40 +965,40 @@ fun DeviceCapabilitiesScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    "DEVICE CAPABILITY ENGINE (${capabilities.count { it.status == CapabilityStatus.SUPPORTED }}/${capabilities.size} READY)",
-                    color = KaelGold,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Bold,
-                    fontFamily = FontFamily.Monospace
+                    "Device Capability Engine (${capabilities.count { it.status == CapabilityStatus.SUPPORTED }}/${capabilities.size} Ready)",
+                    color = TextHigh,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold
                 )
                 TextButton(onClick = onReinspect) {
-                    Text("RE-PROBE", color = CyberCyan, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+                    Text("Re-probe", color = AccentCyan, fontSize = 12.sp)
                 }
             }
         }
 
         items(capabilities) { item ->
             val statusColor = when (item.status) {
-                CapabilityStatus.SUPPORTED -> SignalEmerald
-                CapabilityStatus.PERMISSION_NEEDED -> KaelGold
-                CapabilityStatus.UNSUPPORTED -> AlertRed
+                CapabilityStatus.SUPPORTED -> AccentEmerald
+                CapabilityStatus.PERMISSION_NEEDED -> AccentAmber
+                CapabilityStatus.UNSUPPORTED -> AccentRed
             }
-            TerminalCard(title = "${item.hardwareName} // ${item.status.name}") {
-                Text("KAEL Role: ${item.kaelApplication}", color = TextPrimary, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
-                Text("Probe: ${item.detail}", color = statusColor, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
-                Text(item.apiLevelNotes, color = TextSecondary, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+            SectionCard(title = item.hardwareName, badge = item.status.name, badgeColor = statusColor) {
+                Text(item.kaelApplication, color = TextHigh, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(item.detail, color = statusColor, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+                Text(item.apiLevelNotes, color = TextMuted, fontSize = 11.sp)
             }
         }
     }
 }
 
 @Composable
-fun SensorsUsbAndToolkitScreen(
+fun SensorsUsbAndToolkitView(
     sensorSnap: SensorLiveSnapshot,
     usbDevices: List<UsbHardwareItem>,
     netPerf: NetworkPerfResult?
 ) {
-    var hashInput by remember { mutableStateOf("kael-moblab-test") }
+    var hashInput by remember { mutableStateOf("kael-moblab") }
     val sha256Out = remember(hashInput) {
         MessageDigest.getInstance("SHA-256")
             .digest(hashInput.toByteArray())
@@ -896,33 +1008,33 @@ fun SensorsUsbAndToolkitScreen(
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
-            .padding(12.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         item {
-            TerminalCard(title = "KAEL SENSORS // FIELD CONTEXT & THERMAL TELEMETRY") {
-                MetricRow("GPS Coordinates", if (sensorSnap.latitude != null) "${"%.5f".format(sensorSnap.latitude)}, ${"%.5f".format(sensorSnap.longitude)}" else "No fix / Indoor")
-                MetricRow("Compass Azimuth", sensorSnap.compassAzimuthDeg?.let { "${it.roundToInt()}°" } ?: "N/A")
-                MetricRow("Magnetic Field", sensorSnap.magneticFieldUt?.let { "${"%.1f".format(it)} µT" } ?: "N/A")
-                MetricRow(
+            SectionCard(title = "SENSORS & FIELD TELEMETRY", badge = "${sensorSnap.batteryTempCelsius}°C") {
+                KVRow("GPS Position", if (sensorSnap.latitude != null) "${"%.5f".format(sensorSnap.latitude)}, ${"%.5f".format(sensorSnap.longitude)}" else "No fix / Indoor")
+                KVRow("Compass Heading", sensorSnap.compassAzimuthDeg?.let { "${it.roundToInt()}°" } ?: "N/A")
+                KVRow("Magnetic Field", sensorSnap.magneticFieldUt?.let { "${"%.1f".format(it)} µT" } ?: "N/A")
+                KVRow(
                     "Accelerometer (X/Y/Z)",
                     if (sensorSnap.accelX != null) "${"%.1f".format(sensorSnap.accelX)} / ${"%.1f".format(sensorSnap.accelY)} / ${"%.1f".format(sensorSnap.accelZ)} m/s²" else "N/A"
                 )
-                MetricRow("Gyroscope", sensorSnap.gyroMagnitudeRad?.let { "${"%.2f".format(it)} rad/s" } ?: "N/A")
-                MetricRow("Barometer", sensorSnap.pressureHpa?.let { "${"%.1f".format(it)} hPa" } ?: "Not present")
-                MetricRow("Battery & Thermal", "${sensorSnap.batteryPercent}% • ${sensorSnap.batteryTempCelsius}°C • ${sensorSnap.batteryVoltageMv} mV")
-                MetricRow("NFC / IR Hardware", "NFC: ${if (sensorSnap.nfcSupported) (if (sensorSnap.nfcEnabled) "ON" else "OFF") else "None"} | IR Blaster: ${if (sensorSnap.irEmitterPresent) "YES" else "None"}")
+                KVRow("Gyroscope", sensorSnap.gyroMagnitudeRad?.let { "${"%.2f".format(it)} rad/s" } ?: "N/A")
+                KVRow("Barometer", sensorSnap.pressureHpa?.let { "${"%.1f".format(it)} hPa" } ?: "Not present")
+                KVRow("Battery & Voltage", "${sensorSnap.batteryPercent}% • ${sensorSnap.batteryTempCelsius}°C • ${sensorSnap.batteryVoltageMv} mV")
+                KVRow("NFC / IR Hardware", "NFC: ${if (sensorSnap.nfcSupported) (if (sensorSnap.nfcEnabled) "ON" else "OFF") else "None"} • IR: ${if (sensorSnap.irEmitterPresent) "YES" else "None"}")
             }
         }
 
         item {
-            TerminalCard(title = "KAEL USB LAB // USB-C OTG & ESP32 HARDWARE (${usbDevices.size})") {
+            SectionCard(title = "USB-C OTG & ESP32 HARDWARE LAB", badge = "${usbDevices.size} ATTACHED") {
                 if (usbDevices.isEmpty()) {
-                    Text("No USB-C OTG peripheral attached. Connect an ESP32, CP210x/CH340 UART, or supported RF dongle.", color = TextSecondary, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+                    Text("No USB-C OTG peripheral attached. Connect an ESP32, CP210x/CH340 UART, or supported RF peripheral.", color = TextMuted, fontSize = 12.sp)
                 } else {
                     usbDevices.forEach { usb ->
-                        MetricRow(
-                            "${usb.productName} (VID:0x${usb.vendorId.toString(16)} PID:0x${usb.productId.toString(16)})",
+                        KVRow(
+                            "${usb.productName} (0x${usb.vendorId.toString(16)}:0x${usb.productId.toString(16)})",
                             usb.kaelDriverCategory
                         )
                     }
@@ -931,68 +1043,75 @@ fun SensorsUsbAndToolkitScreen(
         }
 
         item {
-            TerminalCard(title = "KAEL TOOLKIT // INTERFACE IPs, DNS & SHA-256") {
-                MetricRow("Active Transport", netPerf?.activeTransport ?: "N/A")
-                MetricRow("System DNS Servers", netPerf?.dnsServers?.joinToString(", ")?.ifBlank { "N/A" } ?: "N/A")
+            SectionCard(title = "NETWORK & CRYPTO TOOLKIT", badge = "SHA-256") {
+                KVRow("Active Transport", netPerf?.activeTransport ?: "N/A")
+                KVRow("DNS Servers", netPerf?.dnsServers?.joinToString(", ")?.ifBlank { "N/A" } ?: "N/A")
                 netPerf?.localInterfaceIps?.forEach { ipLine ->
-                    MetricRow("Interface Address", ipLine)
+                    KVRow("Interface IP", ipLine)
                 }
                 Spacer(modifier = Modifier.height(8.dp))
                 OutlinedTextField(
                     value = hashInput,
                     onValueChange = { hashInput = it },
-                    label = { Text("SHA-256 Input Payload", fontFamily = FontFamily.Monospace, fontSize = 11.sp) },
+                    label = { Text("SHA-256 Input", fontSize = 12.sp) },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
-                Spacer(modifier = Modifier.height(4.dp))
-                Text("SHA-256: $sha256Out", color = CyberCyan, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = sha256Out,
+                    color = AccentCyan,
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace
+                )
             }
         }
     }
 }
 
 @Composable
-fun SignalMapDialog(
+fun SignalMapModal(
     surveyPoints: List<SurveyPoint>,
     onDismiss: () -> Unit
 ) {
     AlertDialog(
         onDismissRequest = onDismiss,
-        containerColor = CardBg,
+        containerColor = SurfaceCard,
         title = {
-            Text("SIGNAL SURVEY MAP (${surveyPoints.size} LOCATIONS)", color = KaelGold, fontSize = 14.sp, fontFamily = FontFamily.Monospace)
+            Text("Signal Survey Map (${surveyPoints.size} Spots)", color = TextHigh, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
         },
         text = {
             if (surveyPoints.isEmpty()) {
-                Text("No survey locations recorded yet. Tap [Start Location Survey] at 2 or more spots to compare.", color = TextSecondary, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
+                Text("No survey spots logged yet. Run Start Location Survey at 2+ positions to compare.", color = TextMuted, fontSize = 13.sp)
             } else {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     surveyPoints.forEachIndexed { idx, pt ->
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .background(BgDark, RoundedCornerShape(4.dp))
-                                .border(1.dp, CardBorder, RoundedCornerShape(4.dp))
-                                .padding(8.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(BgCanvas)
+                                .border(1.dp, StrokeSubtle, RoundedCornerShape(8.dp))
+                                .padding(10.dp)
                         ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text("#${idx + 1} ${pt.label}", color = TextHigh, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                                PillBadge(text = "BEST: ${pt.recommendedPath}", color = AccentEmerald)
+                            }
+                            Spacer(modifier = Modifier.height(4.dp))
                             Text(
-                                "#${idx + 1} ${pt.label} -> WIN: ${pt.recommendedPath}",
-                                color = SignalEmerald,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold,
+                                "Cell: ${pt.cellularTech} (${pt.cellularRsrpDbm ?: "N/A"} dBm) [${pt.cellularScores.compositeScore}] • Wi-Fi: ${pt.wifiBand} (${pt.wifiRssiDbm ?: "N/A"} dBm) [${pt.wifiScores.compositeScore}]",
+                                color = TextMuted,
+                                fontSize = 11.sp,
                                 fontFamily = FontFamily.Monospace
                             )
                             Text(
-                                "Cell: ${pt.cellularTech} (${pt.cellularRsrpDbm ?: "N/A"} dBm) [${pt.cellularScores.compositeScore}/100] | Wi-Fi: ${pt.wifiBand} (${pt.wifiRssiDbm ?: "N/A"} dBm) [${pt.wifiScores.compositeScore}/100]",
-                                color = TextPrimary,
-                                fontSize = 10.sp,
-                                fontFamily = FontFamily.Monospace
-                            )
-                            Text(
-                                "RTT: ${pt.latencyMs?.roundToInt() ?: "N/A"} ms | Loss: ${pt.packetLossPercent.roundToInt()}% | GPS: ${if (pt.latitude != null) "${"%.4f".format(pt.latitude)},${"%.4f".format(pt.longitude)}" else "Indoor"}",
-                                color = TextSecondary,
-                                fontSize = 10.sp,
+                                "RTT: ${pt.latencyMs?.roundToInt() ?: "N/A"} ms • Loss: ${pt.packetLossPercent.roundToInt()}% • ${if (pt.latitude != null) "${"%.4f".format(pt.latitude)}, ${"%.4f".format(pt.longitude)}" else "Indoor"}",
+                                color = AccentCyan,
+                                fontSize = 11.sp,
                                 fontFamily = FontFamily.Monospace
                             )
                         }
@@ -1002,59 +1121,110 @@ fun SignalMapDialog(
         },
         confirmButton = {
             TextButton(onClick = onDismiss) {
-                Text("CLOSE", color = KaelGold, fontFamily = FontFamily.Monospace)
+                Text("Close", color = AccentEmerald)
             }
         }
     )
 }
 
 @Composable
-fun TerminalCard(
+fun SectionCard(
     title: String,
+    badge: String? = null,
+    badgeColor: Color = AccentCyan,
     content: @Composable ColumnScope.() -> Unit
 ) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .background(CardBg, RoundedCornerShape(6.dp))
-            .border(1.dp, CardBorder, RoundedCornerShape(6.dp))
-            .padding(12.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(SurfaceCard)
+            .border(1.dp, StrokeSubtle, RoundedCornerShape(12.dp))
+            .padding(14.dp)
     ) {
-        Text(
-            text = title,
-            color = KaelGold,
-            fontSize = 11.sp,
-            fontWeight = FontWeight.Bold,
-            fontFamily = FontFamily.Monospace
-        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = title,
+                color = TextHigh,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 0.6.sp
+            )
+            if (badge != null) {
+                PillBadge(text = badge, color = badgeColor)
+            }
+        }
         HorizontalDivider(
-            modifier = Modifier.padding(vertical = 6.dp),
+            modifier = Modifier.padding(vertical = 10.dp),
             thickness = 1.dp,
-            color = CardBorder
+            color = StrokeSubtle
         )
         content()
     }
 }
 
 @Composable
-fun MetricRow(label: String, value: String) {
+fun PillBadge(text: String, color: Color) {
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(6.dp))
+            .background(color.copy(alpha = 0.14f))
+            .border(1.dp, color.copy(alpha = 0.4f), RoundedCornerShape(6.dp))
+            .padding(horizontal = 8.dp, vertical = 2.dp)
+    ) {
+        Text(
+            text = text,
+            color = color,
+            fontSize = 10.sp,
+            fontWeight = FontWeight.SemiBold,
+            fontFamily = FontFamily.Monospace
+        )
+    }
+}
+
+@Composable
+fun SignalProgressBar(score: Int, color: Color) {
+    val fraction = (score.coerceIn(0, 100)) / 100f
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(6.dp)
+            .clip(RoundedCornerShape(3.dp))
+            .background(SurfaceElevated)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth(fraction)
+                .fillMaxHeight()
+                .clip(RoundedCornerShape(3.dp))
+                .background(color)
+        )
+    }
+}
+
+@Composable
+fun KVRow(label: String, value: String) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = 2.dp),
-        horizontalArrangement = Arrangement.SpaceBetween
+            .padding(vertical = 3.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
     ) {
         Text(
             text = label,
-            color = TextSecondary,
-            fontSize = 11.sp,
-            fontFamily = FontFamily.Monospace,
+            color = TextMuted,
+            fontSize = 12.sp,
             modifier = Modifier.weight(0.45f)
         )
         Text(
             text = value,
-            color = TextPrimary,
-            fontSize = 11.sp,
+            color = TextHigh,
+            fontSize = 12.sp,
             fontWeight = FontWeight.Medium,
             fontFamily = FontFamily.Monospace,
             modifier = Modifier.weight(0.55f)
@@ -1080,36 +1250,21 @@ private fun saveSurveyReportToFile(
     val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
     val file = File(context.getExternalFilesDir(null) ?: context.filesDir, "kael_survey_$ts.json")
     val json = buildString {
-        append("{
-")
-        append("  "product": "KAEL MobLab",
-")
-        append("  "timestampMs": ${System.currentTimeMillis()},
-")
-        append("  "bestMeasuredConnection": "${rec.bestMeasuredConnection}",
-")
-        append("  "mostStableLocation": "${rec.mostStableLocation}",
-")
-        append("  "reasoning": "${rec.primaryReasoning.replace(""", "'")}",
-")
-        append("  "cellularOperator": "${cell.activeOperator}",
-")
-        append("  "cellularTech": "${cell.networkTypeLabel}",
-")
-        append("  "cellularRsrpDbm": ${cell.primaryRsrpDbm ?: "null"},
-")
-        append("  "wifiSsid": "${wifi.currentSsid}",
-")
-        append("  "wifiRssiDbm": ${wifi.rssiDbm ?: "null"},
-")
-        append("  "latencyMs": ${perf?.latencyMs ?: "null"},
-")
-        append("  "packetLossPercent": ${perf?.packetLossPercent ?: 0.0},
-")
-        append("  "surveyPointsCount": ${points.size}
-")
-        append("}
-")
+        append("{\n")
+        append("  \"product\": \"KAEL MobLab\",\n")
+        append("  \"timestampMs\": ${System.currentTimeMillis()},\n")
+        append("  \"bestMeasuredConnection\": \"${rec.bestMeasuredConnection}\",\n")
+        append("  \"mostStableLocation\": \"${rec.mostStableLocation}\",\n")
+        append("  \"reasoning\": \"${rec.primaryReasoning.replace("\"", "'")}\",\n")
+        append("  \"cellularOperator\": \"${cell.activeOperator}\",\n")
+        append("  \"cellularTech\": \"${cell.networkTypeLabel}\",\n")
+        append("  \"cellularRsrpDbm\": ${cell.primaryRsrpDbm ?: "null"},\n")
+        append("  \"wifiSsid\": \"${wifi.currentSsid}\",\n")
+        append("  \"wifiRssiDbm\": ${wifi.rssiDbm ?: "null"},\n")
+        append("  \"latencyMs\": ${perf?.latencyMs ?: "null"},\n")
+        append("  \"packetLossPercent\": ${perf?.packetLossPercent ?: 0.0},\n")
+        append("  \"surveyPointsCount\": ${points.size}\n")
+        append("}\n")
     }
     file.writeText(json)
     return file

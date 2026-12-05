@@ -21,6 +21,7 @@ jobs:
         with:
           java-version: "17"
           distribution: "temurin"
+          cache: "gradle"
 
       - name: Setup Android SDK
         uses: android-actions/setup-android@v3
@@ -33,13 +34,14 @@ jobs:
       - name: Build Debug APK
         run: |
           ./gradlew assembleDebug --no-daemon --stacktrace
+          cp app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/debug/KAEL-MobLab-v1.0.${{ github.run_number }}.apk
           ls -lh app/build/outputs/apk/debug/
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: KAEL-MobLab-APK
-          path: app/build/outputs/apk/debug/app-debug.apk
+          path: app/build/outputs/apk/debug/KAEL-MobLab-v1.0.${{ github.run_number }}.apk
           if-no-files-found: error
 
       - name: Publish APK to GitHub Releases
@@ -48,10 +50,11 @@ jobs:
           tag_name: "v1.0.${{ github.run_number }}"
           name: "KAEL MobLab v1.0.${{ github.run_number }}"
           body: |
-            ### KAEL MobLab v1.0.${{ github.run_number }} — Mobile Signal & Security Intelligence
-            **Tagline:** *Understand Your Signal. Master Your Network.*
-            - **Find Better Signal (Signature Survey & Map):** Multi-location cellular (LTE/5G NR), Wi-Fi (2.4/5/6 GHz), BLE, and Internet performance survey with 4-Pillar Recommendation Engine (Radio Quality, Internet Performance, Stability, Confidence).
-            - **Device Capability Engine:** Dynamic runtime hardware discovery across 13 Android radio, sensor, and peripheral subsystems.
-            - **KAEL Packet Lab & Hotspot Security Monitor:** Local `VpnService` IPv4/IPv6 packet, DNS query, and TLS SNI inspector for the phone's Wi-Fi/Cellular traffic + Hotspot client inventory (`/proc/net/arp`, `ip neigh`), tethered interface telemetry (`/proc/net/dev`), and authorized hotspot DNS/proxy security audit guide.
-            - **Full 11-Module Suite:** Signal, Wi-Fi, Link (BLE), Network, Packet Lab, NFC, Infrared, Sensors, USB Lab (OTG/ESP32), Toolkit, and Intelligence.
-          files: app/build/outputs/apk/debug/app-debug.apk
+            ### KAEL MobLab v1.0.${{ github.run_number }} (`ai.kael.moblab`)
+            Direct Android APK build from `main`.
+            - **Find Better Signal**: Cellular (`LTE`/`5G NR` RSRP, RSRQ, SINR) vs. Wi-Fi (`2.4`/`5`/`6 GHz` RSSI, Link Speed) live comparison, multi-spot survey logger, Signal Map, JSON report export, and 4-Pillar Recommendation Engine.
+            - **Device Capability Engine**: Runtime hardware discovery across 13 Android subsystems.
+            - **Packet Lab & Hotspot Security Monitor**: Local `VpnService` IPv4/DNS/SNI header inspector + connected hotspot client table (`ip neigh`, `/proc/net/arp`) and per-interface RX/TX byte counters (`/proc/net/dev`).
+          files: |
+            app/build/outputs/apk/debug/KAEL-MobLab-v1.0.${{ github.run_number }}.apk
+            app/build/outputs/apk/debug/app-debug.apk
