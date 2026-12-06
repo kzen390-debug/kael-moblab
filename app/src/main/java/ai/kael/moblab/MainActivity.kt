@@ -2,9 +2,11 @@ package ai.kael.moblab
 
 import ai.kael.moblab.engine.*
 import ai.kael.moblab.model.*
+import ai.kael.moblab.security.FileTransferProgressState
 import ai.kael.moblab.security.HotspotAndLanSecurityMonitor
 import ai.kael.moblab.security.KaelVpnPacketService
 import ai.kael.moblab.security.ReceivedFileRecord
+import ai.kael.moblab.security.TransferPhase
 import android.Manifest
 import android.app.Activity
 import android.content.Context
@@ -183,7 +185,7 @@ fun KaelGlassRoot(
 
     val packetFlows by KaelVpnPacketService.flows.collectAsState()
     val receivedFiles by hotspotMonitor.receivedFiles.collectAsState()
-    val transferStatus by hotspotMonitor.transferStatus.collectAsState()
+    val transferProgress by hotspotMonitor.transferProgress.collectAsState()
 
     var vpnActive by remember { mutableStateOf(KaelVpnPacketService.isRunning.get()) }
     var lanMulticastActive by remember { mutableStateOf(hotspotMonitor.isLanCaptureRunning.get()) }
@@ -256,7 +258,6 @@ fun KaelGlassRoot(
         }
         permLauncher.launch(perms.toTypedArray())
 
-        // Start LAN File Receiver on port 8080 automatically so this phone can send/receive files right away
         hotspotMonitor.startLanFileServer(scope, 8080)
         fileServerActive = true
 
@@ -322,7 +323,6 @@ fun KaelGlassRoot(
         Scaffold(
             containerColor = Color.Transparent,
             topBar = {
-                // Compact single-row Glass Top Bar with fixed height and weight(1f) so it NEVER stretches vertically
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -431,7 +431,6 @@ fun KaelGlassRoot(
                 }
             },
             bottomBar = {
-                // Equal-width 5-tab Glass Bottom Dock so all 5 tabs always fit cleanly
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -598,7 +597,7 @@ fun KaelGlassRoot(
                         fileServerActive = fileServerActive,
                         isScanningWifiDevices = isScanningWifiDevices,
                         phoneWifiIp = hotspotMonitor.getPrimaryLanIp(),
-                        transferStatus = transferStatus,
+                        transferProgress = transferProgress,
                         receivedFiles = receivedFiles,
                         packetFlows = packetFlows,
                         hotspotClients = hotspotClients,
@@ -606,6 +605,9 @@ fun KaelGlassRoot(
                         onSendFileToDevice = { targetIp ->
                             selectedTargetIpForFile = targetIp
                             filePickerLauncher.launch("*/*")
+                        },
+                        onDismissTransferProgress = {
+                            hotspotMonitor.clearTransferProgress()
                         },
                         onShareLanLink = { link ->
                             val sendIntent = Intent(Intent.ACTION_SEND).apply {
@@ -1232,12 +1234,13 @@ fun SecurityAndHotspotGlassView(
     fileServerActive: Boolean,
     isScanningWifiDevices: Boolean,
     phoneWifiIp: String,
-    transferStatus: String?,
+    transferProgress: FileTransferProgressState,
     receivedFiles: List<ReceivedFileRecord>,
     packetFlows: List<PacketFlowRecord>,
     hotspotClients: List<HotspotClientRecord>,
     ifaceStats: List<InterfaceTrafficStat>,
     onSendFileToDevice: (String) -> Unit,
+    onDismissTransferProgress: () -> Unit,
     onShareLanLink: (String) -> Unit,
     onToggleVpn: () -> Unit,
     onToggleLanMulticast: () -> Unit,
@@ -1254,7 +1257,7 @@ fun SecurityAndHotspotGlassView(
         verticalArrangement = Arrangement.spacedBy(14.dp),
         contentPadding = PaddingValues(bottom = 16.dp)
     ) {
-        // 1. All Devices Connected to My Wi-Fi & Hotspot + 1-Tap Send File
+        // 1. All Devices Connected to My Wi-Fi & Hotspot + Live File Transmission Progress Monitor
         item {
             GlassCard(
                 title = "Devices on My Wi-Fi & Hotspot",
@@ -1298,36 +1301,123 @@ fun SecurityAndHotspotGlassView(
                     }
                 }
 
-                if (transferStatus != null) {
-                    Spacer(modifier = Modifier.height(10.dp))
-                    Box(
+                // Live File Transmission Progress & Verification Card
+                if (transferProgress.phase != TransferPhase.IDLE) {
+                    Spacer(modifier = Modifier.height(12.dp))
+                    val (statusLabel, phaseColor) = when (transferProgress.phase) {
+                        TransferPhase.STAGING -> "PREPARING" to SkyCyan
+                        TransferPhase.TRANSMITTING_P2P -> "TRANSMITTING (${transferProgress.progressPercent}%)" to SkyCyan
+                        TransferPhase.HOSTED_WAITING_FOR_PEER -> "WAITING FOR DEVICE (0%)" to WarmAmber
+                        TransferPhase.TRANSMITTING_TO_BROWSER -> "SENDING (${transferProgress.progressPercent}%)" to SkyCyan
+                        TransferPhase.RECEIVING_FROM_PEER -> "RECEIVING (${transferProgress.progressPercent}%)" to SkyCyan
+                        TransferPhase.COMPLETED_VERIFIED -> "VERIFIED 100% SENT" to MintEmerald
+                        TransferPhase.FAILED -> "INTERRUPTED" to SoftCoral
+                        TransferPhase.IDLE -> "" to SkyCyan
+                    }
+
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(MintEmerald.copy(alpha = 0.15f))
-                            .border(1.dp, MintEmerald.copy(alpha = 0.4f), RoundedCornerShape(12.dp))
-                            .padding(10.dp)
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(phaseColor.copy(alpha = 0.13f))
+                            .border(1.dp, phaseColor.copy(alpha = 0.5f), RoundedCornerShape(16.dp))
+                            .padding(14.dp)
                     ) {
-                        Column {
-                            Text(text = transferStatus, color = TextBright, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                            Spacer(modifier = Modifier.height(4.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
                             Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier.weight(1f)
                             ) {
-                                Text(
-                                    text = "Wi-Fi Drop Link: $dropPortalUrl",
-                                    color = SkyCyan,
-                                    fontSize = 11.sp,
-                                    fontFamily = FontFamily.Monospace
+                                Icon(
+                                    imageVector = when (transferProgress.phase) {
+                                        TransferPhase.COMPLETED_VERIFIED -> Icons.Outlined.CheckCircle
+                                        TransferPhase.HOSTED_WAITING_FOR_PEER -> Icons.Outlined.Info
+                                        TransferPhase.FAILED -> Icons.Outlined.Warning
+                                        else -> Icons.Outlined.Send
+                                    },
+                                    contentDescription = null,
+                                    tint = phaseColor,
+                                    modifier = Modifier.size(18.dp)
                                 )
+                                Text(
+                                    text = transferProgress.fileName.ifBlank { "File Transfer" },
+                                    color = TextBright,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            GlassPill(text = statusLabel, color = phaseColor)
+                        }
+
+                        Spacer(modifier = Modifier.height(10.dp))
+
+                        // Live 0% - 100% Progress Bar
+                        SmoothProgressBar(
+                            score = transferProgress.progressPercent,
+                            color = phaseColor
+                        )
+
+                        Spacer(modifier = Modifier.height(6.dp))
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = "${formatBytes(transferProgress.bytesTransferred)} / ${formatBytes(transferProgress.totalBytes)} (${transferProgress.progressPercent}%)",
+                                color = TextBright,
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = if (transferProgress.speedMbps > 0.0) "${"%.1f".format(transferProgress.speedMbps)} Mbps • Peer: ${transferProgress.targetOrPeerIp}" else "Peer: ${transferProgress.targetOrPeerIp}",
+                                color = TextSoft,
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace
+                            )
+                        }
+
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = transferProgress.verificationMessage,
+                            color = TextSoft,
+                            fontSize = 11.sp,
+                            lineHeight = 15.sp
+                        )
+
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Drop URL: ${transferProgress.dropUrl.ifBlank { dropPortalUrl }}",
+                                color = SkyCyan,
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                                 Text(
                                     text = "Share Link",
                                     color = WarmAmber,
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.Bold,
                                     modifier = Modifier.clickable { onShareLanLink(dropPortalUrl) }
+                                )
+                                Text(
+                                    text = "Dismiss",
+                                    color = TextDim,
+                                    fontSize = 11.sp,
+                                    modifier = Modifier.clickable { onDismissTransferProgress() }
                                 )
                             }
                         }
@@ -1345,13 +1435,18 @@ fun SecurityAndHotspotGlassView(
                 } else {
                     hotspotClients.forEach { client ->
                         val isMe = client.reachabilityState == "THIS PHONE"
+                        val isActiveTarget = transferProgress.phase != TransferPhase.IDLE && transferProgress.targetOrPeerIp == client.ipAddress
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(vertical = 4.dp)
                                 .clip(RoundedCornerShape(14.dp))
                                 .background(GlassInnerFill)
-                                .border(1.dp, GlassBorderBottom, RoundedCornerShape(14.dp))
+                                .border(
+                                    1.dp,
+                                    if (isActiveTarget) MintEmerald else GlassBorderBottom,
+                                    RoundedCornerShape(14.dp)
+                                )
                                 .padding(12.dp)
                         ) {
                             Row(
@@ -1405,7 +1500,7 @@ fun SecurityAndHotspotGlassView(
                                                 modifier = Modifier.size(14.dp)
                                             )
                                             Text(
-                                                text = "Send File",
+                                                text = if (isActiveTarget && transferProgress.phase == TransferPhase.COMPLETED_VERIFIED) "Sent 100%" else "Send File",
                                                 color = TextBright,
                                                 fontSize = 11.sp,
                                                 fontWeight = FontWeight.Bold
@@ -1435,7 +1530,7 @@ fun SecurityAndHotspotGlassView(
                 if (receivedFiles.isNotEmpty()) {
                     Spacer(modifier = Modifier.height(10.dp))
                     Text(
-                        text = "Files Received Over Wi-Fi (${receivedFiles.size})",
+                        text = "Verified Received Files (${receivedFiles.size})",
                         color = MintEmerald,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Bold
@@ -1443,8 +1538,8 @@ fun SecurityAndHotspotGlassView(
                     Spacer(modifier = Modifier.height(4.dp))
                     receivedFiles.forEach { rf ->
                         GlassKVRow(
-                            "${rf.fileName} (from ${rf.senderIp})",
-                            "${rf.sizeBytes / 1024} KB"
+                            "✓ ${rf.fileName} (from ${rf.senderIp})",
+                            formatBytes(rf.sizeBytes)
                         )
                     }
                 }
@@ -2014,8 +2109,8 @@ fun ScoreRingGauge(score: Int, color: Color) {
 @Composable
 fun SmoothProgressBar(score: Int, color: Color) {
     val animatedFraction by animateFloatAsState(
-        targetValue = (score.coerceIn(4, 100)) / 100f,
-        animationSpec = tween(durationMillis = 500),
+        targetValue = (score.coerceIn(0, 100)) / 100f,
+        animationSpec = tween(durationMillis = 250),
         label = "SmoothBar"
     )
     Box(
