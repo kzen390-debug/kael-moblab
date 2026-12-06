@@ -185,6 +185,7 @@ fun KaelGlassRoot(
 
     val packetFlows by KaelVpnPacketService.flows.collectAsState()
     val receivedFiles by hotspotMonitor.receivedFiles.collectAsState()
+    val latestReceivedAlert by hotspotMonitor.latestReceivedFileAlert.collectAsState()
     val transferProgress by hotspotMonitor.transferProgress.collectAsState()
 
     var vpnActive by remember { mutableStateOf(KaelVpnPacketService.isRunning.get()) }
@@ -208,7 +209,8 @@ fun KaelGlassRoot(
                         scope = scope,
                         targetIp = selectedTargetIpForFile,
                         file = staged.first,
-                        displayName = staged.second
+                        displayName = staged.second,
+                        originalUri = uri
                     )
                 }
             }
@@ -272,6 +274,9 @@ fun KaelGlassRoot(
     LaunchedEffect(Unit) {
         while (true) {
             delay(3000)
+            if (!hotspotMonitor.isFileServerRunning.get()) {
+                hotspotMonitor.startLanFileServer(scope, 8080)
+            }
             cellSnap = cellularCollector.collectSnapshot()
             wifiSnap = wifiCollector.collectSnapshot(false)
             bleDevices = bleCollector.getDiscoveredDevices()
@@ -606,6 +611,29 @@ fun KaelGlassRoot(
                             selectedTargetIpForFile = targetIp
                             filePickerLauncher.launch("*/*")
                         },
+                        onRetryDirectPush = {
+                            val f = hotspotMonitor.stagedFile
+                            val name = hotspotMonitor.stagedFileName
+                            val target = hotspotMonitor.targetDeviceIp
+                            if (f != null && f.exists()) {
+                                scope.launch {
+                                    hotspotMonitor.sendFileToWifiDevice(scope, target, f, name)
+                                }
+                            }
+                        },
+                        onQuickShareFile = {
+                            val uri = hotspotMonitor.stagedFileUri
+                            if (uri != null) {
+                                try {
+                                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                        type = "*/*"
+                                        putExtra(Intent.EXTRA_STREAM, uri)
+                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                    }
+                                    context.startActivity(Intent.createChooser(shareIntent, "Beam File via Quick Share / Bluetooth"))
+                                } catch (_: Exception) {}
+                            }
+                        },
                         onDismissTransferProgress = {
                             hotspotMonitor.clearTransferProgress()
                         },
@@ -689,8 +717,110 @@ fun KaelGlassRoot(
                     onDismiss = { showSignalMapModal = false }
                 )
             }
+
+            // Full-Screen "Done Receiving File!" Popup Dialog on the Receiver Device
+            val alertRecord = latestReceivedAlert
+            if (alertRecord != null) {
+                ReceiverDoneDialog(
+                    record = alertRecord,
+                    onViewInSecurityTab = {
+                        hotspotMonitor.dismissReceivedFileAlert()
+                        currentTab = KaelNavTab.TRAFFIC
+                    },
+                    onDismiss = {
+                        hotspotMonitor.dismissReceivedFileAlert()
+                    }
+                )
+            }
         }
     }
+}
+
+@Composable
+fun ReceiverDoneDialog(
+    record: ReceivedFileRecord,
+    onViewInSecurityTab: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = Color(0xFF0F172A),
+        shape = RoundedCornerShape(26.dp),
+        title = {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .background(MintEmerald.copy(alpha = 0.22f))
+                        .border(1.dp, MintEmerald, CircleShape),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        Icons.Outlined.CheckCircle,
+                        contentDescription = "Done Receiving",
+                        tint = MintEmerald,
+                        modifier = Modifier.size(24.dp)
+                    )
+                }
+                Column {
+                    Text(
+                        text = "Done Receiving File!",
+                        color = MintEmerald,
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = "100% Verified Wi-Fi Delivery",
+                        color = TextSoft,
+                        fontSize = 12.sp
+                    )
+                }
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(GlassInnerFill)
+                    .border(1.dp, MintEmerald.copy(alpha = 0.45f), RoundedCornerShape(16.dp))
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                GlassKVRow("File Name", record.fileName)
+                GlassKVRow("File Size", "${formatBytes(record.sizeBytes)} (100%)")
+                GlassKVRow("Sent From IP", record.senderIp)
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "Saved directly to:\n${record.savedPath}",
+                    color = SkyCyan,
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = onViewInSecurityTab,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = MintEmerald,
+                    contentColor = DeepBase
+                ),
+                shape = RoundedCornerShape(14.dp)
+            ) {
+                Text("Done • View Files", fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Close", color = TextSoft)
+            }
+        }
+    )
 }
 
 @Composable
@@ -1240,6 +1370,8 @@ fun SecurityAndHotspotGlassView(
     hotspotClients: List<HotspotClientRecord>,
     ifaceStats: List<InterfaceTrafficStat>,
     onSendFileToDevice: (String) -> Unit,
+    onRetryDirectPush: () -> Unit,
+    onQuickShareFile: () -> Unit,
     onDismissTransferProgress: () -> Unit,
     onShareLanLink: (String) -> Unit,
     onToggleVpn: () -> Unit,
@@ -1261,7 +1393,7 @@ fun SecurityAndHotspotGlassView(
         item {
             GlassCard(
                 title = "Devices on My Wi-Fi & Hotspot",
-                subtitle = "Scan your Wi-Fi or Hotspot and tap 'Send File' on any device to transfer files",
+                subtitle = "Open KAEL MobLab on both devices for instant zero-link file push, or use Quick Share",
                 badgeText = if (isScanningWifiDevices) "Scanning..." else "${hotspotClients.size} Found",
                 badgeColor = MintEmerald
             ) {
@@ -1307,10 +1439,10 @@ fun SecurityAndHotspotGlassView(
                     val (statusLabel, phaseColor) = when (transferProgress.phase) {
                         TransferPhase.STAGING -> "PREPARING" to SkyCyan
                         TransferPhase.TRANSMITTING_P2P -> "TRANSMITTING (${transferProgress.progressPercent}%)" to SkyCyan
-                        TransferPhase.HOSTED_WAITING_FOR_PEER -> "WAITING FOR DEVICE (0%)" to WarmAmber
+                        TransferPhase.HOSTED_WAITING_FOR_PEER -> "NEEDS RECEIVER" to WarmAmber
                         TransferPhase.TRANSMITTING_TO_BROWSER -> "SENDING (${transferProgress.progressPercent}%)" to SkyCyan
                         TransferPhase.RECEIVING_FROM_PEER -> "RECEIVING (${transferProgress.progressPercent}%)" to SkyCyan
-                        TransferPhase.COMPLETED_VERIFIED -> "VERIFIED 100% SENT" to MintEmerald
+                        TransferPhase.COMPLETED_VERIFIED -> "DONE • 100% SENT" to MintEmerald
                         TransferPhase.FAILED -> "INTERRUPTED" to SoftCoral
                         TransferPhase.IDLE -> "" to SkyCyan
                     }
@@ -1353,12 +1485,12 @@ fun SecurityAndHotspotGlassView(
                                     overflow = TextOverflow.Ellipsis
                                 )
                             }
+                            Spacer(modifier = Modifier.width(6.dp))
                             GlassPill(text = statusLabel, color = phaseColor)
                         }
 
                         Spacer(modifier = Modifier.height(10.dp))
 
-                        // Live 0% - 100% Progress Bar
                         SmoothProgressBar(
                             score = transferProgress.progressPercent,
                             color = phaseColor
@@ -1393,31 +1525,131 @@ fun SecurityAndHotspotGlassView(
                             lineHeight = 15.sp
                         )
 
-                        Spacer(modifier = Modifier.height(8.dp))
+                        Spacer(modifier = Modifier.height(10.dp))
+
+                        // Zero-Link Action Buttons (Retry Direct Push + Quick Share / Bluetooth + Dismiss)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            if (transferProgress.phase == TransferPhase.HOSTED_WAITING_FOR_PEER || transferProgress.phase == TransferPhase.FAILED) {
+                                Button(
+                                    onClick = onRetryDirectPush,
+                                    shape = RoundedCornerShape(10.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = MintEmerald,
+                                        contentColor = DeepBase
+                                    ),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text("Retry Direct Push", fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                                }
+                            }
+                            OutlinedButton(
+                                onClick = onQuickShareFile,
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text("Quick Share / BT", color = SkyCyan, fontSize = 11.sp, maxLines = 1)
+                            }
+                            TextButton(
+                                onClick = onDismissTransferProgress,
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
+                            ) {
+                                Text("Dismiss", color = TextDim, fontSize = 11.sp)
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(4.dp))
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = "Drop URL: ${transferProgress.dropUrl.ifBlank { dropPortalUrl }}",
-                                color = SkyCyan,
-                                fontSize = 11.sp,
-                                fontFamily = FontFamily.Monospace
+                                text = "Browser Fallback: ${transferProgress.dropUrl.ifBlank { dropPortalUrl }}",
+                                color = TextDim,
+                                fontSize = 10.sp,
+                                fontFamily = FontFamily.Monospace,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
                             )
-                            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "Share Link",
+                                color = WarmAmber,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.clickable { onShareLanLink(dropPortalUrl) }
+                            )
+                        }
+                    }
+                }
+
+                // Receiver Status Card: Shows files received on THIS phone with "DONE RECEIVING" badge
+                if (receivedFiles.isNotEmpty()) {
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(MintEmerald.copy(alpha = 0.14f))
+                            .border(1.dp, MintEmerald.copy(alpha = 0.55f), RoundedCornerShape(16.dp))
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Icon(Icons.Outlined.CheckCircle, contentDescription = null, tint = MintEmerald, modifier = Modifier.size(18.dp))
                                 Text(
-                                    text = "Share Link",
-                                    color = WarmAmber,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    modifier = Modifier.clickable { onShareLanLink(dropPortalUrl) }
+                                    text = "Done Receiving on This Device (${receivedFiles.size})",
+                                    color = TextBright,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Bold
                                 )
+                            }
+                            GlassPill(text = "SAVED TO DOWNLOADS", color = MintEmerald)
+                        }
+                        receivedFiles.forEach { rf ->
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(GlassInnerFill)
+                                    .padding(8.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text(
+                                        text = "✓ ${rf.fileName}",
+                                        color = MintEmerald,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Text(
+                                        text = "${formatBytes(rf.sizeBytes)} • From ${rf.senderIp}",
+                                        color = TextBright,
+                                        fontSize = 11.sp
+                                    )
+                                }
                                 Text(
-                                    text = "Dismiss",
-                                    color = TextDim,
-                                    fontSize = 11.sp,
-                                    modifier = Modifier.clickable { onDismissTransferProgress() }
+                                    text = "Saved: ${rf.savedPath}",
+                                    color = TextSoft,
+                                    fontSize = 10.sp,
+                                    fontFamily = FontFamily.Monospace
                                 )
                             }
                         }
@@ -1508,7 +1740,7 @@ fun SecurityAndHotspotGlassView(
                                         }
                                     }
                                 } else {
-                                    GlassPill(text = "THIS PHONE", color = SkyCyan)
+                                    GlassPill(text = "THIS PHONE (RECEIVER ON)", color = SkyCyan)
                                 }
                             }
                             Spacer(modifier = Modifier.height(6.dp))
@@ -1524,23 +1756,6 @@ fun SecurityAndHotspotGlassView(
                                 fontSize = 11.sp
                             )
                         }
-                    }
-                }
-
-                if (receivedFiles.isNotEmpty()) {
-                    Spacer(modifier = Modifier.height(10.dp))
-                    Text(
-                        text = "Verified Received Files (${receivedFiles.size})",
-                        color = MintEmerald,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                    Spacer(modifier = Modifier.height(4.dp))
-                    receivedFiles.forEach { rf ->
-                        GlassKVRow(
-                            "✓ ${rf.fileName} (from ${rf.senderIp})",
-                            formatBytes(rf.sizeBytes)
-                        )
                     }
                 }
             }
