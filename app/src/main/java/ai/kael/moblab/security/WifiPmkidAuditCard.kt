@@ -8,13 +8,18 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -45,9 +50,9 @@ private const val PMKID_CANDIDATE_LIMIT = 100_000
 @Composable
 internal fun WifiPmkidAuditCard(context: Context) {
     val scope = rememberCoroutineScope()
-    var captureUri by remember { mutableStateOf<Uri?>(null) }
     var wordlistUri by remember { mutableStateOf<Uri?>(null) }
-    var capture by remember { mutableStateOf<WifiPmkidCapture?>(null) }
+    var captures by remember { mutableStateOf<List<WifiPmkidCapture>>(emptyList()) }
+    var selectedCaptureIndex by remember { mutableStateOf(0) }
     var captureName by remember { mutableStateOf("No capture selected") }
     var wordlistName by remember { mutableStateOf("No wordlist selected") }
     var permissionConfirmed by remember { mutableStateOf(false) }
@@ -57,27 +62,29 @@ internal fun WifiPmkidAuditCard(context: Context) {
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var showRecoveredPassphrase by remember { mutableStateOf(false) }
     var auditJob by remember { mutableStateOf<Job?>(null) }
+    val selectedCapture = captures.getOrNull(selectedCaptureIndex)
 
     val capturePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        captureUri = uri
-        capture = null
+        captures = emptyList()
+        selectedCaptureIndex = 0
         result = null
         errorMessage = null
+        progress = 0
         showRecoveredPassphrase = false
         captureName = uri?.lastPathSegment?.substringAfterLast('/') ?: "No capture selected"
         if (uri != null) {
             scope.launch {
                 try {
                     val parsed = withContext(Dispatchers.IO) {
-                        context.contentResolver.openInputStream(uri)?.bufferedReader(StandardCharsets.UTF_8)?.use { reader ->
-                            reader.lineSequence()
-                                .mapNotNull(WifiPmkidAuditor::parseCaptureLine)
-                                .firstOrNull()
+                        val input = context.contentResolver.openInputStream(uri)
+                            ?: error("Could not open the selected capture file.")
+                        input.bufferedReader(StandardCharsets.UTF_8).use { reader ->
+                            WifiPmkidAuditor.parseCaptureLines(reader.lineSequence())
                         }
                     }
-                    capture = parsed
-                    if (parsed == null) {
-                        errorMessage = "No supported WPA*01 PMKID record was found. WPA*02 EAPOL and WPA3 records are not supported by this first version."
+                    captures = parsed
+                    if (parsed.isEmpty()) {
+                        errorMessage = "No supported WPA*01 PMKID records were found. WPA*02 EAPOL and WPA3 records are not supported."
                     }
                 } catch (error: Exception) {
                     errorMessage = error.localizedMessage ?: "Could not read the selected capture file."
@@ -120,12 +127,63 @@ internal fun WifiPmkidAuditCard(context: Context) {
                 Text("Import .hc22000 / PMKID capture")
             }
             Text(captureName, color = Color(0xFF9AAAC0))
-            capture?.let {
+            if (captures.isNotEmpty()) {
                 Text(
-                    "Target: ${it.ssidText}  •  AP ${it.accessPointMac}",
-                    color = MaterialTheme.colorScheme.onSurface,
-                    fontWeight = FontWeight.SemiBold
+                    "${captures.size} supported PMKID record(s) loaded — select the target below. Import is limited to the first 500 valid records.",
+                    color = Color(0xFF9AAAC0)
                 )
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 240.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    itemsIndexed(captures) { index, candidate ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    selectedCaptureIndex = index
+                                    result = null
+                                    errorMessage = null
+                                    progress = 0
+                                    showRecoveredPassphrase = false
+                                }
+                                .padding(vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            RadioButton(
+                                selected = selectedCaptureIndex == index,
+                                onClick = {
+                                    selectedCaptureIndex = index
+                                    result = null
+                                    errorMessage = null
+                                    progress = 0
+                                    showRecoveredPassphrase = false
+                                }
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    "${index + 1}. ${candidate.ssidText}",
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Text(
+                                    "AP ${candidate.accessPointMac}  •  Client ${candidate.clientMac}",
+                                    color = Color(0xFF9AAAC0),
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                            }
+                        }
+                    }
+                }
+                selectedCapture?.let { target ->
+                    Text(
+                        "Selected target: ${target.ssidText}  •  AP ${target.accessPointMac}",
+                        color = MaterialTheme.colorScheme.primary,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
             }
             Button(
                 onClick = { wordlistPicker.launch(arrayOf("*/*")) },
@@ -149,7 +207,7 @@ internal fun WifiPmkidAuditCard(context: Context) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(
                     onClick = {
-                        val selectedCapture = capture ?: return@Button
+                        val auditTarget = selectedCapture ?: return@Button
                         val selectedWordlist = wordlistUri ?: return@Button
                         result = null
                         errorMessage = null
@@ -164,7 +222,7 @@ internal fun WifiPmkidAuditCard(context: Context) {
                                         ?: error("Could not open the selected wordlist.")
                                     BufferedReader(InputStreamReader(input, StandardCharsets.UTF_8)).use { reader ->
                                         WifiPmkidAuditor.audit(
-                                            capture = selectedCapture,
+                                            capture = auditTarget,
                                             candidates = reader.lineSequence(),
                                             maxCandidates = PMKID_CANDIDATE_LIMIT,
                                             isCancelled = { currentJob?.isActive == false },
@@ -188,7 +246,7 @@ internal fun WifiPmkidAuditCard(context: Context) {
                             }
                         }
                     },
-                    enabled = capture != null && wordlistUri != null && permissionConfirmed && !isRunning
+                    enabled = selectedCapture != null && wordlistUri != null && permissionConfirmed && !isRunning
                 ) {
                     Text("Start offline audit")
                 }

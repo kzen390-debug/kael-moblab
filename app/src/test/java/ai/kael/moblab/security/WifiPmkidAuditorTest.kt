@@ -106,6 +106,46 @@ class WifiPmkidAuditorTest {
         assertEquals(1, latestProgress)
     }
 
+
+    @Test
+    fun parsesMultipleSupportedPmkidRecordsInFileOrder() {
+        val secondRecord = validCaptureLine
+            .replace("001122334455", "AABBCCDDEEFF")
+            .replace("4b41454c2d4c4142", "4b41454c2d4c414232")
+
+        val captures = WifiPmkidAuditor.parseCaptureLines(
+            sequenceOf(validCaptureLine, "not-a-record", secondRecord)
+        )
+
+        assertEquals(2, captures.size)
+        assertEquals("KAEL-LAB", captures[0].ssidText)
+        assertEquals("00:11:22:33:44:55", captures[0].accessPointMac)
+        assertEquals("KAEL-LAB2", captures[1].ssidText)
+        assertEquals("AA:BB:CC:DD:EE:FF", captures[1].accessPointMac)
+    }
+
+    @Test
+    fun ignoresUnsupportedEapolAndMalformedLinesWhenParsingCaptureFile() {
+        val captures = WifiPmkidAuditor.parseCaptureLines(
+            sequenceOf("WPA*02*unsupported", "bad", validCaptureLine, "WPA*01*broken")
+        )
+
+        assertEquals(1, captures.size)
+        assertEquals("KAEL-LAB", captures.single().ssidText)
+    }
+
+    @Test
+    fun stopsParsingAfterConfiguredRecordLimit() {
+        val secondRecord = validCaptureLine.replace("001122334455", "AABBCCDDEEFF")
+        val captures = WifiPmkidAuditor.parseCaptureLines(
+            sequenceOf(validCaptureLine, secondRecord, validCaptureLine),
+            maxRecords = 1
+        )
+
+        assertEquals(1, captures.size)
+        assertEquals("00:11:22:33:44:55", captures.single().accessPointMac)
+    }
+
     private fun hexToBytes(value: String): ByteArray =
         value.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
 }
