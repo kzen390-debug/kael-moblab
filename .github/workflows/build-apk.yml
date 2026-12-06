@@ -2,7 +2,7 @@ name: Build KAEL MobLab APK
 
 on:
   push:
-    branches: [ "main", "feat/wifi-lab-audit" ]
+    branches: [ "main" ]
   pull_request:
     branches: [ "main" ]
   workflow_dispatch:
@@ -47,6 +47,7 @@ jobs:
           if-no-files-found: error
 
       - name: Publish APK to GitHub Releases
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: "v1.0.${{ github.run_number }}"
