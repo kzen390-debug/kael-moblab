@@ -48,6 +48,7 @@ object WifiPmkidAuditor {
     private const val PMKID_LENGTH_BYTES = 16
     private const val DEFAULT_MAX_CANDIDATES = 100_000
     private const val HARD_MAX_CANDIDATES = 1_000_000
+    const val MAX_CAPTURE_RECORDS = 500
     private val PMK_NAME_PREFIX = "PMK Name".toByteArray(StandardCharsets.US_ASCII)
 
     /**
@@ -75,6 +76,28 @@ object WifiPmkidAuditor {
             stationAddress = clientMac,
             ssidBytes = ssid
         )
+    }
+
+    /**
+     * Parses supported PMKID records from a Hashcat 22000 capture file.
+     * Invalid and unsupported lines are ignored. Parsing stops after
+     * [maxRecords] valid records so a malformed or oversized file cannot
+     * consume unbounded memory. Record order is preserved.
+     */
+    fun parseCaptureLines(
+        lines: Sequence<String>,
+        maxRecords: Int = MAX_CAPTURE_RECORDS
+    ): List<WifiPmkidCapture> {
+        require(maxRecords in 1..MAX_CAPTURE_RECORDS) {
+            "Record limit must be between 1 and $MAX_CAPTURE_RECORDS."
+        }
+
+        val captures = ArrayList<WifiPmkidCapture>(minOf(maxRecords, 32))
+        for (line in lines) {
+            if (captures.size >= maxRecords) break
+            parseCaptureLine(line)?.let(captures::add)
+        }
+        return captures
     }
 
     /**

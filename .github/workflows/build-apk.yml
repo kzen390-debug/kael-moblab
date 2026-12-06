@@ -57,7 +57,7 @@ jobs:
             Direct Android APK build from `main`.
             - **Find Better Signal**: Cellular (`LTE`/`5G NR`) vs. Wi-Fi telemetry, nearby Wi-Fi access-point scanner sorted by RSSI with dBm/band/channel/security metadata, multi-spot survey logger, Signal Map and 4-Pillar Recommendation Engine.
             - **Device Capability Engine**: Runtime hardware discovery across 13 Android subsystems.
-            - **KAEL WiFiLab**: Authorized offline WPA2 PMKID wordlist auditing from imported Hashcat 22000 `WPA*01` captures, local passphrase-strength heuristics and router hardening checklist. No live password guessing, EAPOL/WPA3 cracking, monitor-mode capture or deauthentication.
+            - **KAEL WiFiLab**: Authorized offline WPA2 PMKID wordlist auditing from Hashcat 22000 `WPA*01` capture files with multi-record AP/client selection (up to 500 imported records), local passphrase-strength heuristics and router hardening checklist. No live password guessing, EAPOL/WPA3 cracking, monitor-mode capture or deauthentication.
             - **Packet Lab & Hotspot Security Monitor**: Local `VpnService` IPv4/DNS/SNI header inspector + connected hotspot client table (`ip neigh`, `/proc/net/arp`) and per-interface RX/TX byte counters (`/proc/net/dev`).
           files: |
             app/build/outputs/apk/debug/KAEL-MobLab-v1.0.${{ github.run_number }}.apk
