@@ -40,7 +40,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -104,7 +103,7 @@ class MainActivity : ComponentActivity() {
         sensorCollector = SensorAndHardwareCollector(this)
         networkEngine = NetworkDiagnosticsEngine(this)
         intelligenceEngine = KaelIntelligenceEngine()
-        hotspotMonitor = HotspotAndLanSecurityMonitor()
+        hotspotMonitor = HotspotAndLanSecurityMonitor(this)
 
         sensorCollector.startListening()
 
@@ -137,6 +136,8 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() {
         sensorCollector.stopListening()
         bleCollector.stopBleScan()
+        hotspotMonitor.stopLanMulticastInspector()
+        hotspotMonitor.stopOwnedDeviceProxy()
         super.onDestroy()
     }
 }
@@ -175,20 +176,12 @@ fun KaelGlassRoot(
     var spotLabelInput by remember { mutableStateOf("Living Room") }
 
     val packetFlows by KaelVpnPacketService.flows.collectAsState()
-    val vpnActive by KaelVpnPacketService.isRunningFlow.collectAsState()
-    var hotspotStatus by remember { mutableStateOf<HotspotInterfaceStatus?>(null) }
-    var isScanningHotspot by remember { mutableStateOf(false) }
+    var vpnActive by remember { mutableStateOf(KaelVpnPacketService.isRunning.get()) }
+    var lanMulticastActive by remember { mutableStateOf(hotspotMonitor.isLanCaptureRunning.get()) }
+    var ownedProxyActive by remember { mutableStateOf(hotspotMonitor.isOwnedDeviceProxyRunning.get()) }
+    var isScanningWifiDevices by remember { mutableStateOf(false) }
     var hotspotClients by remember { mutableStateOf<List<HotspotClientRecord>>(emptyList()) }
     var ifaceStats by remember { mutableStateOf<List<InterfaceTrafficStat>>(emptyList()) }
-
-    // Live Signal Finder rolling telemetry
-    var liveHuntingMode by remember { mutableStateOf(true) }
-    var cellHistory by remember { mutableStateOf<List<Int>>(emptyList()) }
-    var wifiHistory by remember { mutableStateOf<List<Int>>(emptyList()) }
-    var bestCellDbm by remember { mutableStateOf<Int?>(null) }
-    var bestWifiDbm by remember { mutableStateOf<Int?>(null) }
-    var baselineCellDbm by remember { mutableStateOf<Int?>(null) }
-    var baselineWifiDbm by remember { mutableStateOf<Int?>(null) }
 
     val permLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -213,6 +206,7 @@ fun KaelGlassRoot(
             } else {
                 context.startService(intent)
             }
+            vpnActive = true
         }
     }
 
@@ -233,39 +227,25 @@ fun KaelGlassRoot(
         permLauncher.launch(perms.toTypedArray())
 
         netPerf = networkEngine.runDiagnostics(runThroughputTest = false)
-        hotspotStatus = hotspotMonitor.detectHotspotStatus()
-        isScanningHotspot = true
+        isScanningWifiDevices = true
         hotspotClients = hotspotMonitor.scanHotspotAndSubnetClients()
-        isScanningHotspot = false
+        isScanningWifiDevices = false
         ifaceStats = hotspotMonitor.readInterfaceTrafficStats()
         recommendation = intelligenceEngine.generateRecommendation(cellSnap, wifiSnap, netPerf, surveyPoints)
     }
 
-    LaunchedEffect(liveHuntingMode) {
+    LaunchedEffect(Unit) {
         while (true) {
-            delay(if (liveHuntingMode) 1000L else 3000L)
-            val newCell = cellularCollector.collectSnapshot()
-            val newWifi = wifiCollector.collectSnapshot(false)
-            cellSnap = newCell
-            wifiSnap = newWifi
+            delay(3000)
+            cellSnap = cellularCollector.collectSnapshot()
+            wifiSnap = wifiCollector.collectSnapshot(false)
             bleDevices = bleCollector.getDiscoveredDevices()
             sensorSnap = sensorCollector.captureSnapshot()
             usbDevices = sensorCollector.inspectUsbOtgDevices()
-            hotspotStatus = hotspotMonitor.detectHotspotStatus()
-
-            newCell.primaryRsrpDbm?.let { rsrp ->
-                cellHistory = (cellHistory + rsrp).takeLast(30)
-                if (baselineCellDbm == null) baselineCellDbm = rsrp
-                if (bestCellDbm == null || rsrp > bestCellDbm!!) bestCellDbm = rsrp
-            }
-            if (newWifi.isConnected) {
-                newWifi.rssiDbm?.let { rssi ->
-                    wifiHistory = (wifiHistory + rssi).takeLast(30)
-                    if (baselineWifiDbm == null) baselineWifiDbm = rssi
-                    if (bestWifiDbm == null || rssi > bestWifiDbm!!) bestWifiDbm = rssi
-                }
-            }
-            recommendation = intelligenceEngine.generateRecommendation(newCell, newWifi, netPerf, surveyPoints)
+            vpnActive = KaelVpnPacketService.isRunning.get()
+            lanMulticastActive = hotspotMonitor.isLanCaptureRunning.get()
+            ownedProxyActive = hotspotMonitor.isOwnedDeviceProxyRunning.get()
+            recommendation = intelligenceEngine.generateRecommendation(cellSnap, wifiSnap, netPerf, surveyPoints)
         }
     }
 
@@ -274,7 +254,6 @@ fun KaelGlassRoot(
             .fillMaxSize()
             .background(DeepBase)
     ) {
-        // Ambient Glassmorphism Mesh Orbs in Background
         Canvas(modifier = Modifier.fillMaxSize()) {
             drawCircle(
                 brush = Brush.radialGradient(
@@ -469,22 +448,6 @@ fun KaelGlassRoot(
             ) { targetTab ->
                 when (targetTab) {
                     KaelNavTab.SURVEY -> FindBetterSignalGlassView(
-                        liveHuntingMode = liveHuntingMode,
-                        onToggleLiveHunting = { liveHuntingMode = !liveHuntingMode },
-                        cellHistory = cellHistory,
-                        wifiHistory = wifiHistory,
-                        bestCellDbm = bestCellDbm,
-                        bestWifiDbm = bestWifiDbm,
-                        baselineCellDbm = baselineCellDbm,
-                        baselineWifiDbm = baselineWifiDbm,
-                        onResetPeak = {
-                            cellHistory = cellSnap.primaryRsrpDbm?.let { listOf(it) } ?: emptyList()
-                            wifiHistory = if (wifiSnap.isConnected) wifiSnap.rssiDbm?.let { listOf(it) } ?: emptyList() else emptyList()
-                            bestCellDbm = cellSnap.primaryRsrpDbm
-                            baselineCellDbm = cellSnap.primaryRsrpDbm
-                            bestWifiDbm = if (wifiSnap.isConnected) wifiSnap.rssiDbm else null
-                            baselineWifiDbm = if (wifiSnap.isConnected) wifiSnap.rssiDbm else null
-                        },
                         cellSnap = cellSnap,
                         wifiSnap = wifiSnap,
                         bleDevices = bleDevices,
@@ -571,9 +534,11 @@ fun KaelGlassRoot(
 
                     KaelNavTab.TRAFFIC -> SecurityAndHotspotGlassView(
                         vpnActive = vpnActive,
+                        lanMulticastActive = lanMulticastActive,
+                        ownedProxyActive = ownedProxyActive,
+                        isScanningWifiDevices = isScanningWifiDevices,
+                        phoneWifiIp = wifiSnap.ipAddress,
                         packetFlows = packetFlows,
-                        hotspotStatus = hotspotStatus,
-                        isScanningHotspot = isScanningHotspot,
                         hotspotClients = hotspotClients,
                         ifaceStats = ifaceStats,
                         onToggleVpn = {
@@ -582,6 +547,7 @@ fun KaelGlassRoot(
                                     action = KaelVpnPacketService.ACTION_STOP
                                 }
                                 context.startService(stopIntent)
+                                vpnActive = false
                             } else {
                                 val prep = VpnService.prepare(context)
                                 if (prep != null) {
@@ -595,19 +561,35 @@ fun KaelGlassRoot(
                                     } else {
                                         context.startService(startIntent)
                                     }
-                                                        }
+                                    vpnActive = true
+                                }
+                            }
+                        },
+                        onToggleLanMulticast = {
+                            if (lanMulticastActive) {
+                                hotspotMonitor.stopLanMulticastInspector()
+                                lanMulticastActive = false
+                            } else {
+                                hotspotMonitor.startLanMulticastInspector(scope)
+                                lanMulticastActive = true
+                            }
+                        },
+                        onToggleOwnedProxy = {
+                            if (ownedProxyActive) {
+                                hotspotMonitor.stopOwnedDeviceProxy()
+                                ownedProxyActive = false
+                            } else {
+                                hotspotMonitor.startOwnedDeviceProxy(scope, 8888)
+                                ownedProxyActive = true
                             }
                         },
                         onClearFlows = { KaelVpnPacketService.clearFlows() },
                         onRefreshHotspot = {
-                            if (!isScanningHotspot) {
-                                scope.launch {
-                                    isScanningHotspot = true
-                                    hotspotStatus = hotspotMonitor.detectHotspotStatus()
-                                    hotspotClients = hotspotMonitor.scanHotspotAndSubnetClients()
-                                    ifaceStats = hotspotMonitor.readInterfaceTrafficStats()
-                                    isScanningHotspot = false
-                                }
+                            scope.launch {
+                                isScanningWifiDevices = true
+                                hotspotClients = hotspotMonitor.scanHotspotAndSubnetClients()
+                                ifaceStats = hotspotMonitor.readInterfaceTrafficStats()
+                                isScanningWifiDevices = false
                             }
                         }
                     )
@@ -637,15 +619,6 @@ fun KaelGlassRoot(
 
 @Composable
 fun FindBetterSignalGlassView(
-    liveHuntingMode: Boolean,
-    onToggleLiveHunting: () -> Unit,
-    cellHistory: List<Int>,
-    wifiHistory: List<Int>,
-    bestCellDbm: Int?,
-    bestWifiDbm: Int?,
-    baselineCellDbm: Int?,
-    baselineWifiDbm: Int?,
-    onResetPeak: () -> Unit,
     cellSnap: CellularSnapshot,
     wifiSnap: WifiSnapshot,
     bleDevices: List<BleDeviceItem>,
@@ -676,114 +649,6 @@ fun FindBetterSignalGlassView(
         verticalArrangement = Arrangement.spacedBy(14.dp),
         contentPadding = PaddingValues(bottom = 16.dp)
     ) {
-        // 0. Live Signal Finder (Real-Time Walk-Around Meter & Sparkline)
-        item {
-            val activeDbm = if (wifiSnap.isConnected && wifiSnap.rssiDbm != null) wifiSnap.rssiDbm else cellSnap.primaryRsrpDbm
-            val activeBest = if (wifiSnap.isConnected && wifiSnap.rssiDbm != null) bestWifiDbm else bestCellDbm
-            val activeBase = if (wifiSnap.isConnected && wifiSnap.rssiDbm != null) baselineWifiDbm else baselineCellDbm
-            val activeLabel = if (wifiSnap.isConnected && wifiSnap.rssiDbm != null) "Wi-Fi RSSI" else "SIM RSRP"
-            val deltaDb = if (activeDbm != null && activeBase != null) activeDbm - activeBase else null
-            val headingLabel = sensorSnap.compassAzimuthDeg?.let { deg ->
-                val dirs = listOf("N", "NE", "E", "SE", "S", "SW", "W", "NW")
-                val idx = (((deg % 360f) + 360f) % 360f / 45f).roundToInt() % 8
-                "${dirs[idx]} ${deg.roundToInt()}°"
-            } ?: "—"
-
-            GlassCard(
-                title = "Live Signal Finder",
-                subtitle = "Walk slowly around your room — watch the live graph rise to find your strongest spot",
-                badgeText = if (liveHuntingMode) "LIVE 1s" else "3s Poll",
-                badgeColor = if (liveHuntingMode) MintEmerald else SkyCyan
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = activeDbm?.let { "$it dBm" } ?: "Waiting...",
-                            color = TextBright,
-                            fontSize = 24.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                        val deltaText = when {
-                            deltaDb == null -> "$activeLabel • Compass: $headingLabel"
-                            deltaDb > 0 -> "$activeLabel • ▲ +${deltaDb} dB stronger • $headingLabel"
-                            deltaDb < 0 -> "$activeLabel • ▼ ${deltaDb} dB weaker • $headingLabel"
-                            else -> "$activeLabel • Steady • $headingLabel"
-                        }
-                        Text(
-                            text = deltaText,
-                            color = when {
-                                deltaDb != null && deltaDb > 0 -> MintEmerald
-                                deltaDb != null && deltaDb < 0 -> SoftCoral
-                                else -> TextSoft
-                            },
-                            fontSize = 11.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                    activeBest?.let { peak ->
-                        GlassPill(text = "Best: $peak dBm", color = WarmAmber)
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(10.dp))
-
-                LiveSignalSparkline(
-                    cellHistory = cellHistory,
-                    wifiHistory = wifiHistory,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(92.dp)
-                )
-
-                Spacer(modifier = Modifier.height(10.dp))
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Button(
-                        onClick = onToggleLiveHunting,
-                        shape = RoundedCornerShape(14.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = if (liveHuntingMode) MintEmerald else SkyCyan,
-                            contentColor = DeepBase
-                        ),
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(40.dp)
-                    ) {
-                        Text(
-                            text = if (liveHuntingMode) "Live 1s Active" else "Enable Live 1s",
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 12.sp,
-                            maxLines = 1,
-                            softWrap = false
-                        )
-                    }
-                    OutlinedButton(
-                        onClick = onResetPeak,
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier.height(40.dp)
-                    ) {
-                        Text(
-                            text = "Reset Peak",
-                            color = TextSoft,
-                            fontSize = 12.sp,
-                            maxLines = 1,
-                            softWrap = false
-                        )
-                    }
-                }
-            }
-        }
-
-        // 1. Hero Smart Recommendation Glass Card
         item {
             GlassCard(
                 title = "Best Connection Right Now",
@@ -838,13 +703,11 @@ fun FindBetterSignalGlassView(
             }
         }
 
-        // 2. Side-by-Side Live Comparison (Mobile Data vs Wi-Fi)
         item {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                // SIM / Mobile Data Glass Tile
                 Box(modifier = Modifier.weight(1f)) {
                     val cellScore = recommendation.cellularPillar.compositeScore
                     GlassSurface(
@@ -886,7 +749,6 @@ fun FindBetterSignalGlassView(
                     }
                 }
 
-                // Wi-Fi Glass Tile
                 Box(modifier = Modifier.weight(1f)) {
                     val wifiScore = recommendation.wifiPillar.compositeScore
                     GlassSurface(
@@ -930,7 +792,6 @@ fun FindBetterSignalGlassView(
             }
         }
 
-        // 3. Beginner-Friendly Guided Room Survey
         item {
             GlassCard(
                 title = "Find Your Best Spot (Room Survey)",
@@ -938,7 +799,6 @@ fun FindBetterSignalGlassView(
                 badgeText = "${surveyPoints.size} Saved",
                 badgeColor = SkyCyan
             ) {
-                // Quick Room Preset Chips
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1035,7 +895,6 @@ fun FindBetterSignalGlassView(
 
                 Spacer(modifier = Modifier.height(12.dp))
 
-                // Friendly 3-column summary pills
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -1086,7 +945,6 @@ fun FindBetterSignalGlassView(
 
                 Spacer(modifier = Modifier.height(8.dp))
 
-                // Expandable Technical Details for Advanced Users
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1295,12 +1153,16 @@ fun RadiosGlassView(
 @Composable
 fun SecurityAndHotspotGlassView(
     vpnActive: Boolean,
+    lanMulticastActive: Boolean,
+    ownedProxyActive: Boolean,
+    isScanningWifiDevices: Boolean,
+    phoneWifiIp: String,
     packetFlows: List<PacketFlowRecord>,
-    hotspotStatus: HotspotInterfaceStatus?,
-    isScanningHotspot: Boolean,
     hotspotClients: List<HotspotClientRecord>,
     ifaceStats: List<InterfaceTrafficStat>,
     onToggleVpn: () -> Unit,
+    onToggleLanMulticast: () -> Unit,
+    onToggleOwnedProxy: () -> Unit,
     onClearFlows: () -> Unit,
     onRefreshHotspot: () -> Unit
 ) {
@@ -1311,170 +1173,40 @@ fun SecurityAndHotspotGlassView(
         verticalArrangement = Arrangement.spacedBy(14.dp),
         contentPadding = PaddingValues(bottom = 16.dp)
     ) {
-        // 1. Phone Wi-Fi & Cellular Traffic Inspector
+        // 1. All Devices Connected to My Wi-Fi & Hotspot (254-Host Active Scanner)
         item {
             GlassCard(
-                title = "My Phone Traffic Inspector",
-                subtitle = "See which domains and servers apps on your phone are contacting over Wi-Fi or mobile data",
-                badgeText = if (vpnActive) "Active" else "Paused",
-                badgeColor = if (vpnActive) MintEmerald else TextDim
+                title = "Devices on My Wi-Fi & Hotspot",
+                subtitle = "Sweeps all 254 IP addresses on your Wi-Fi or Hotspot to find every connected device",
+                badgeText = if (isScanningWifiDevices) "Scanning..." else "${hotspotClients.size} Found",
+                badgeColor = MintEmerald
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                Button(
+                    onClick = onRefreshHotspot,
+                    enabled = !isScanningWifiDevices,
+                    shape = RoundedCornerShape(16.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = SkyCyan,
+                        contentColor = DeepBase
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(46.dp)
                 ) {
-                    Button(
-                        onClick = onToggleVpn,
-                        shape = RoundedCornerShape(16.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = if (vpnActive) SoftCoral else MintEmerald,
-                            contentColor = DeepBase
-                        ),
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(46.dp)
-                    ) {
-                        Icon(
-                            imageVector = if (vpnActive) Icons.Outlined.Warning else Icons.Outlined.Lock,
-                            contentDescription = null,
-                            modifier = Modifier.size(17.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = if (vpnActive) "Stop Traffic Monitor" else "Start Traffic Monitor",
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 13.sp
-                        )
-                    }
-                    OutlinedButton(
-                        onClick = onClearFlows,
-                        shape = RoundedCornerShape(16.dp),
-                        modifier = Modifier.height(46.dp)
-                    ) {
-                        Text("Clear (${packetFlows.size})", color = TextSoft, fontSize = 12.sp)
-                    }
+                    Icon(Icons.Outlined.Devices, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = if (isScanningWifiDevices) "Scanning 254 Wi-Fi Addresses..." else "Scan All Connected Wi-Fi Devices",
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 13.sp
+                    )
                 }
 
                 Spacer(modifier = Modifier.height(10.dp))
 
-                if (packetFlows.isEmpty()) {
+                if (hotspotClients.isEmpty()) {
                     Text(
-                        text = "Tap Start Traffic Monitor above to inspect live DNS domain requests and server connections made by your phone.",
-                        color = TextSoft,
-                        fontSize = 12.sp
-                    )
-                } else {
-                    packetFlows.take(20).forEach { flow ->
-                        val titleText = flow.dnsQueryDomain?.let { "Domain Lookup: $it" }
-                            ?: flow.tlsSniHostname?.let { "HTTPS Server: $it" }
-                            ?: "${flow.protocol} Connection to ${flow.destIp}:${flow.destPort}"
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(vertical = 3.dp)
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(GlassInnerFill)
-                                .padding(10.dp)
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Text(
-                                    text = titleText,
-                                    color = TextBright,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                GlassPill(text = flow.protocol, color = SkyCyan)
-                            }
-                            Text(
-                                text = "${flow.sourceIp}:${flow.sourcePort} → ${flow.destIp}:${flow.destPort} (${flow.packetBytes} bytes)",
-                                color = TextDim,
-                                fontSize = 11.sp,
-                                fontFamily = FontFamily.Monospace
-                            )
-                        }
-                    }
-                }
-            }
-        }
-
-        // 2. Who Is Connected to My Hotspot / Wi-Fi
-        item {
-            val isHotspotOn = hotspotStatus?.isHotspotActive == true
-            GlassCard(
-                title = "Devices on My Hotspot & Wi-Fi",
-                subtitle = "Detects active hotspot interfaces and sweeps your local subnet for connected devices",
-                badgeText = if (isHotspotOn) "Hotspot Active" else "${hotspotClients.size} Devices",
-                badgeColor = if (isHotspotOn) MintEmerald else WarmAmber
-            ) {
-                // Hotspot interface status banner (Android 11-15 compatible)
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(GlassInnerFill)
-                        .padding(10.dp),
-                    verticalArrangement = Arrangement.spacedBy(2.dp)
-                ) {
-                    Text(
-                        text = if (isHotspotOn) {
-                            "Hotspot Active • Gateway: ${hotspotStatus?.hotspotGatewayIp ?: "Active"}"
-                        } else {
-                            "Hotspot Status: Not Active"
-                        },
-                        color = if (isHotspotOn) MintEmerald else TextBright,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Text(
-                        text = hotspotStatus?.detectionMethod ?: "Tap Scan Devices to inspect active interfaces",
-                        color = TextSoft,
-                        fontSize = 11.sp
-                    )
-                }
-
-                Spacer(modifier = Modifier.height(8.dp))
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "Connected Hotspot & Local Devices (${hotspotClients.size})",
-                        color = TextSoft,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.weight(1f)
-                    )
-                    TextButton(
-                        onClick = onRefreshHotspot,
-                        enabled = !isScanningHotspot
-                    ) {
-                        Text(
-                            text = if (isScanningHotspot) "Scanning..." else "Scan Devices",
-                            color = if (isScanningHotspot) WarmAmber else SkyCyan,
-                            fontSize = 12.sp,
-                            maxLines = 1,
-                            softWrap = false
-                        )
-                    }
-                }
-
-                if (isScanningHotspot) {
-                    Text(
-                        text = "Sweeping your local hotspot / Wi-Fi subnet for reachable devices...",
-                        color = SkyCyan,
-                        fontSize = 12.sp
-                    )
-                } else if (hotspotClients.isEmpty()) {
-                    Text(
-                        text = "No reachable hotspot or local subnet devices detected right now. Make sure another device is connected and awake, then tap Scan Devices.",
+                        text = "Tap 'Scan All Connected Wi-Fi Devices' above to discover every phone, laptop, smart TV, and router on your current Wi-Fi or Hotspot.",
                         color = TextSoft,
                         fontSize = 12.sp
                     )
@@ -1486,47 +1218,161 @@ fun SecurityAndHotspotGlassView(
                                 .padding(vertical = 4.dp)
                                 .clip(RoundedCornerShape(14.dp))
                                 .background(GlassInnerFill)
+                                .border(1.dp, GlassBorderBottom, RoundedCornerShape(14.dp))
                                 .padding(12.dp)
                         ) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    modifier = Modifier.weight(1f)
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
-                                    Icon(Icons.Outlined.Devices, contentDescription = null, tint = MintEmerald, modifier = Modifier.size(18.dp))
-                                    Column {
-                                        Text(
-                                            text = client.ipAddress,
-                                            color = TextBright,
-                                            fontSize = 14.sp,
-                                            fontWeight = FontWeight.Bold
-                                        )
-                                        if (!client.hostname.isNullOrBlank()) {
-                                            Text(
-                                                text = client.hostname,
-                                                color = SkyCyan,
-                                                fontSize = 11.sp,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
-                                        }
-                                    }
+                                    Icon(
+                                        imageVector = if (client.reachabilityState == "THIS PHONE") Icons.Outlined.PhoneAndroid else Icons.Outlined.Devices,
+                                        contentDescription = null,
+                                        tint = if (client.reachabilityState == "THIS PHONE") SkyCyan else MintEmerald,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Text(
+                                        text = client.ipAddress,
+                                        color = TextBright,
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
                                 }
                                 GlassPill(
                                     text = "${client.reachabilityState}${client.rttMs?.let { " • ${it}ms" } ?: ""}",
-                                    color = MintEmerald
+                                    color = if (client.reachabilityState == "THIS PHONE") SkyCyan else MintEmerald
                                 )
                             }
                             Spacer(modifier = Modifier.height(4.dp))
                             Text(
-                                text = "${client.observedTrafficNote} • Interface: ${client.interfaceName}",
-                                color = TextSoft,
+                                text = client.observedTrafficNote,
+                                color = TextBright,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                            Text(
+                                text = "Host/MAC: ${client.macAddress} • Interface: ${client.interfaceName}",
+                                color = TextDim,
                                 fontSize = 11.sp
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Multi-Device & Local Packet Inspector
+        item {
+            val activeModes = listOf(vpnActive, lanMulticastActive, ownedProxyActive).count { it }
+            GlassCard(
+                title = "Live Packet & Domain Inspector",
+                subtitle = "Inspect packets from this phone AND from your other owned devices on Wi-Fi or Hotspot",
+                badgeText = if (activeModes > 0) "$activeModes Active" else "Ready",
+                badgeColor = if (activeModes > 0) MintEmerald else TextDim
+            ) {
+                // Mode A: This Phone VPN Capture
+                PacketToggleRow(
+                    title = "1. This Phone's Packets (Local VPN)",
+                    description = "Captures DNS domains, HTTPS server names (SNI), and IP/port headers from this phone",
+                    isActive = vpnActive,
+                    onToggle = onToggleVpn
+                )
+
+                Spacer(modifier = Modifier.height(8.dp))
+
+                // Mode B: Other Wi-Fi Devices Broadcast Packets (mDNS / SSDP)
+                PacketToggleRow(
+                    title = "2. Other Wi-Fi Devices' Broadcast Packets",
+                    description = "Captures live mDNS (UDP 5353) and SSDP (UDP 1900) discovery packets sent by other devices on your Wi-Fi",
+                    isActive = lanMulticastActive,
+                    onToggle = onToggleLanMulticast
+                )
+
+                Spacer(modifier = Modifier.height(8.dp))
+
+                // Mode C: Owned-Device Diagnostic Proxy (Port 8888)
+                PacketToggleRow(
+                    title = "3. My Other Devices' Web Traffic (Opt-In Proxy)",
+                    description = "On your other phone/laptop, set Wi-Fi Proxy to ${if (phoneWifiIp != "N/A") phoneWifiIp else "<Phone-IP>"} : 8888 to see all its domains & data packets here",
+                    isActive = ownedProxyActive,
+                    onToggle = onToggleOwnedProxy
+                )
+
+                Spacer(modifier = Modifier.height(12.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Captured Packet Stream (${packetFlows.size})",
+                        color = TextBright,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    TextButton(onClick = onClearFlows) {
+                        Text("Clear List", color = WarmAmber, fontSize = 12.sp)
+                    }
+                }
+
+                if (packetFlows.isEmpty()) {
+                    Text(
+                        text = "Turn on any of the 3 switches above to start seeing live data packets from this phone and your other Wi-Fi/Hotspot devices.",
+                        color = TextSoft,
+                        fontSize = 12.sp
+                    )
+                } else {
+                    packetFlows.take(30).forEach { flow ->
+                        val isOtherDevice = flow.direction.startsWith("OTHER DEVICE")
+                        val badgeColor = if (isOtherDevice) WarmAmber else SkyCyan
+                        val titleText = flow.dnsQueryDomain?.let { "Packet Info: $it" }
+                            ?: flow.tlsSniHostname?.let { "HTTPS Server: $it" }
+                            ?: "${flow.protocol} → ${flow.destIp}:${flow.destPort}"
+
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 3.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(GlassInnerFill)
+                                .border(
+                                    1.dp,
+                                    if (isOtherDevice) WarmAmber.copy(alpha = 0.35f) else GlassBorderBottom,
+                                    RoundedCornerShape(12.dp)
+                                )
+                                .padding(10.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = titleText,
+                                    color = TextBright,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                GlassPill(
+                                    text = if (isOtherDevice) "OTHER DEVICE • ${flow.protocol}" else "THIS PHONE • ${flow.protocol}",
+                                    color = badgeColor
+                                )
+                            }
+                            Spacer(modifier = Modifier.height(2.dp))
+                            Text(
+                                text = "From ${flow.sourceIp}:${flow.sourcePort} → ${flow.destIp}:${flow.destPort} (${flow.packetBytes} B)",
+                                color = TextDim,
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace
                             )
                         }
                     }
@@ -1558,55 +1404,55 @@ fun SecurityAndHotspotGlassView(
                 }
             }
         }
+    }
+}
 
-        // 4. Built-in Quick Guide
-        item {
-            var showGuide by remember { mutableStateOf(false) }
-            GlassCard(
-                title = "How to Use KAEL MobLab",
-                subtitle = "Step-by-step guide for Live Signal Finder, Traffic Inspector & Hotspot Scanner",
-                badgeText = if (showGuide) "Open" else "Guide",
-                badgeColor = SoftIndigo
-            ) {
-                TextButton(
-                    onClick = { showGuide = !showGuide },
-                    contentPadding = PaddingValues(0.dp)
-                ) {
-                    Text(
-                        text = if (showGuide) "Hide Quick Guide" else "Read Quick Guide",
-                        color = SkyCyan,
-                        fontSize = 12.sp,
-                        maxLines = 1,
-                        softWrap = false
-                    )
-                }
-                if (showGuide) {
-                    Spacer(modifier = Modifier.height(6.dp))
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text(
-                            text = "1. Live Signal Finder (Find Signal tab): Enable Live 1s mode, walk slowly around your room, and watch the sparkline rise to find your peak dBm spot. Tap Save Spot to compare rooms.",
-                            color = TextSoft,
-                            fontSize = 12.sp
-                        )
-                        Text(
-                            text = "2. My Phone Traffic Inspector (Security tab): Tap Start Traffic Monitor and approve Android's local VPN prompt. Your internet stays online while KAEL logs your own phone's live DNS domain lookups.",
-                            color = TextSoft,
-                            fontSize = 12.sp
-                        )
-                        Text(
-                            text = "3. Hotspot & Local Devices (Security tab): Turn on your Hotspot and tap Scan Devices. KAEL detects your hotspot interface and sweeps your local subnet for reachable devices and ping times.",
-                            color = TextSoft,
-                            fontSize = 12.sp
-                        )
-                        Text(
-                            text = "4. Android 15 Boundaries: Standard Android apps cannot decrypt HTTPS payloads or capture traffic from other tethered devices without root; KAEL surfaces all lawful, OS-exposed telemetry.",
-                            color = TextDim,
-                            fontSize = 11.sp
-                        )
-                    }
-                }
-            }
+@Composable
+fun PacketToggleRow(
+    title: String,
+    description: String,
+    isActive: Boolean,
+    onToggle: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .background(GlassInnerFill)
+            .border(
+                1.dp,
+                if (isActive) MintEmerald.copy(alpha = 0.5f) else GlassBorderBottom,
+                RoundedCornerShape(16.dp)
+            )
+            .clickable { onToggle() }
+            .padding(12.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                color = TextBright,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Bold
+            )
+            Spacer(modifier = Modifier.height(2.dp))
+            Text(
+                text = description,
+                color = TextSoft,
+                fontSize = 11.sp,
+                lineHeight = 15.sp
+            )
         }
+        Spacer(modifier = Modifier.width(10.dp))
+        Switch(
+            checked = isActive,
+            onCheckedChange = { onToggle() },
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = DeepBase,
+                checkedTrackColor = MintEmerald
+            )
+        )
     }
 }
 
@@ -1633,24 +1479,17 @@ fun HardwareCapabilitiesGlassView(
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
                         text = "$readyCount hardware modules active on this phone",
                         color = TextBright,
                         fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.weight(1f)
+                        fontWeight = FontWeight.SemiBold
                     )
                     TextButton(onClick = onReinspect) {
-                        Text(
-                            text = "Re-check",
-                            color = SkyCyan,
-                            fontSize = 12.sp,
-                            maxLines = 1,
-                            softWrap = false
-                        )
+                        Text("Re-check", color = SkyCyan, fontSize = 12.sp)
                     }
                 }
             }
@@ -1942,80 +1781,8 @@ fun GlassPill(text: String, color: Color) {
             text = text,
             color = color,
             fontSize = 11.sp,
-            fontWeight = FontWeight.SemiBold,
-            maxLines = 1,
-            softWrap = false
+            fontWeight = FontWeight.SemiBold
         )
-    }
-}
-
-@Composable
-fun LiveSignalSparkline(
-    cellHistory: List<Int>,
-    wifiHistory: List<Int>,
-    modifier: Modifier = Modifier
-) {
-    Box(
-        modifier = modifier
-            .clip(RoundedCornerShape(14.dp))
-            .background(GlassInnerFill)
-            .border(1.dp, GlassBorderBottom, RoundedCornerShape(14.dp))
-            .padding(horizontal = 10.dp, vertical = 8.dp)
-    ) {
-        if (cellHistory.size < 2 && wifiHistory.size < 2) {
-            Text(
-                text = "Collecting live signal samples...",
-                color = TextDim,
-                fontSize = 11.sp,
-                modifier = Modifier.align(Alignment.Center)
-            )
-        } else {
-            Canvas(modifier = Modifier.fillMaxSize()) {
-                val minDbm = -125f
-                val maxDbm = -45f
-                val span = (maxDbm - minDbm).coerceAtLeast(1f)
-
-                // Subtle horizontal reference lines
-                listOf(0.25f, 0.5f, 0.75f).forEach { frac ->
-                    val y = size.height * frac
-                    drawLine(
-                        color = Color(0x1EFFFFFF),
-                        start = Offset(0f, y),
-                        end = Offset(size.width, y),
-                        strokeWidth = 1f
-                    )
-                }
-
-                fun drawSeries(values: List<Int>, lineColor: Color) {
-                    if (values.size < 2) return
-                    val path = Path()
-                    val stepX = size.width / (values.size - 1).coerceAtLeast(1)
-                    var lastX = 0f
-                    var lastY = size.height
-                    values.forEachIndexed { idx, dbm ->
-                        val norm = ((dbm.toFloat() - minDbm) / span).coerceIn(0f, 1f)
-                        val x = idx * stepX
-                        val y = size.height * (1f - norm)
-                        if (idx == 0) path.moveTo(x, y) else path.lineTo(x, y)
-                        lastX = x
-                        lastY = y
-                    }
-                    drawPath(
-                        path = path,
-                        color = lineColor,
-                        style = Stroke(width = 4f, cap = StrokeCap.Round)
-                    )
-                    drawCircle(
-                        color = lineColor,
-                        radius = 7f,
-                        center = Offset(lastX, lastY)
-                    )
-                }
-
-                drawSeries(cellHistory, WarmAmber)
-                drawSeries(wifiHistory, MintEmerald)
-            }
-        }
     }
 }
 
