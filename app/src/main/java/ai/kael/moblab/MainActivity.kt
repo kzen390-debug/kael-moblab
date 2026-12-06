@@ -4,12 +4,16 @@ import ai.kael.moblab.engine.*
 import ai.kael.moblab.model.*
 import ai.kael.moblab.security.HotspotAndLanSecurityMonitor
 import ai.kael.moblab.security.KaelVpnPacketService
+import ai.kael.moblab.security.ReceivedFileRecord
 import android.Manifest
 import android.app.Activity
+import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
+import android.provider.OpenableColumns
 import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -52,6 +56,7 @@ import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.File
+import java.io.FileOutputStream
 import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -138,6 +143,7 @@ class MainActivity : ComponentActivity() {
         bleCollector.stopBleScan()
         hotspotMonitor.stopLanMulticastInspector()
         hotspotMonitor.stopOwnedDeviceProxy()
+        hotspotMonitor.stopLanFileServer()
         super.onDestroy()
     }
 }
@@ -176,12 +182,36 @@ fun KaelGlassRoot(
     var spotLabelInput by remember { mutableStateOf("Living Room") }
 
     val packetFlows by KaelVpnPacketService.flows.collectAsState()
+    val receivedFiles by hotspotMonitor.receivedFiles.collectAsState()
+    val transferStatus by hotspotMonitor.transferStatus.collectAsState()
+
     var vpnActive by remember { mutableStateOf(KaelVpnPacketService.isRunning.get()) }
     var lanMulticastActive by remember { mutableStateOf(hotspotMonitor.isLanCaptureRunning.get()) }
     var ownedProxyActive by remember { mutableStateOf(hotspotMonitor.isOwnedDeviceProxyRunning.get()) }
+    var fileServerActive by remember { mutableStateOf(hotspotMonitor.isFileServerRunning.get()) }
     var isScanningWifiDevices by remember { mutableStateOf(false) }
     var hotspotClients by remember { mutableStateOf<List<HotspotClientRecord>>(emptyList()) }
     var ifaceStats by remember { mutableStateOf<List<InterfaceTrafficStat>>(emptyList()) }
+    var selectedTargetIpForFile by remember { mutableStateOf("") }
+
+    val filePickerLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.GetContent()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            scope.launch {
+                val staged = copyUriToStagingFile(context, uri)
+                if (staged != null) {
+                    fileServerActive = true
+                    hotspotMonitor.sendFileToWifiDevice(
+                        scope = scope,
+                        targetIp = selectedTargetIpForFile,
+                        file = staged.first,
+                        displayName = staged.second
+                    )
+                }
+            }
+        }
+    }
 
     val permLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -226,6 +256,10 @@ fun KaelGlassRoot(
         }
         permLauncher.launch(perms.toTypedArray())
 
+        // Start LAN File Receiver on port 8080 automatically so this phone can send/receive files right away
+        hotspotMonitor.startLanFileServer(scope, 8080)
+        fileServerActive = true
+
         netPerf = networkEngine.runDiagnostics(runThroughputTest = false)
         isScanningWifiDevices = true
         hotspotClients = hotspotMonitor.scanHotspotAndSubnetClients()
@@ -245,6 +279,7 @@ fun KaelGlassRoot(
             vpnActive = KaelVpnPacketService.isRunning.get()
             lanMulticastActive = hotspotMonitor.isLanCaptureRunning.get()
             ownedProxyActive = hotspotMonitor.isOwnedDeviceProxyRunning.get()
+            fileServerActive = hotspotMonitor.isFileServerRunning.get()
             recommendation = intelligenceEngine.generateRecommendation(cellSnap, wifiSnap, netPerf, surveyPoints)
         }
     }
@@ -287,152 +322,176 @@ fun KaelGlassRoot(
         Scaffold(
             containerColor = Color.Transparent,
             topBar = {
+                // Compact single-row Glass Top Bar with fixed height and weight(1f) so it NEVER stretches vertically
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 12.dp)
+                        .statusBarsPadding()
+                        .padding(horizontal = 16.dp, vertical = 8.dp)
                 ) {
-                    GlassSurface(
-                        shape = RoundedCornerShape(22.dp),
-                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(20.dp))
+                            .background(Brush.linearGradient(listOf(GlassFillTop, GlassFillBottom)))
+                            .border(
+                                1.dp,
+                                Brush.linearGradient(listOf(GlassBorderTop, GlassBorderBottom)),
+                                RoundedCornerShape(20.dp)
+                            )
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(34.dp)
+                                    .clip(CircleShape)
+                                    .background(
+                                        Brush.linearGradient(
+                                            listOf(MintEmerald.copy(alpha = 0.3f), SkyCyan.copy(alpha = 0.2f))
+                                        )
+                                    )
+                                    .border(1.dp, MintEmerald.copy(alpha = 0.5f), CircleShape),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    Icons.Outlined.Radar,
+                                    contentDescription = null,
+                                    tint = MintEmerald,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "KAEL MobLab",
+                                    color = TextBright,
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = friendlyConnectionSummary(netPerf, wifiSnap, cellSnap),
+                                    color = TextSoft,
+                                    fontSize = 11.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+
+                        Box(
+                            modifier = Modifier
+                                .height(34.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(GlassInnerFill)
+                                .border(1.dp, GlassBorderTop, RoundedCornerShape(12.dp))
+                                .clickable {
+                                    val perms = mutableListOf(
+                                        Manifest.permission.READ_PHONE_STATE,
+                                        Manifest.permission.ACCESS_FINE_LOCATION
+                                    )
+                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                                        perms.add(Manifest.permission.BLUETOOTH_SCAN)
+                                        perms.add(Manifest.permission.BLUETOOTH_CONNECT)
+                                    }
+                                    permLauncher.launch(perms.toTypedArray())
+                                }
+                                .padding(horizontal = 10.dp),
+                            contentAlignment = Alignment.Center
                         ) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(36.dp)
-                                        .clip(CircleShape)
-                                        .background(
-                                            Brush.linearGradient(
-                                                listOf(MintEmerald.copy(alpha = 0.3f), SkyCyan.copy(alpha = 0.2f))
-                                            )
-                                        )
-                                        .border(1.dp, MintEmerald.copy(alpha = 0.5f), CircleShape),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(
-                                        Icons.Outlined.Radar,
-                                        contentDescription = null,
-                                        tint = MintEmerald,
-                                        modifier = Modifier.size(20.dp)
-                                    )
-                                }
-                                Column {
-                                    Text(
-                                        text = "KAEL MobLab",
-                                        color = TextBright,
-                                        fontSize = 17.sp,
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                    Text(
-                                        text = friendlyConnectionSummary(netPerf, wifiSnap, cellSnap),
-                                        color = TextSoft,
-                                        fontSize = 12.sp
-                                    )
-                                }
-                            }
-
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(14.dp))
-                                    .background(GlassInnerFill)
-                                    .border(1.dp, GlassBorderTop, RoundedCornerShape(14.dp))
-                                    .clickable {
-                                        val perms = mutableListOf(
-                                            Manifest.permission.READ_PHONE_STATE,
-                                            Manifest.permission.ACCESS_FINE_LOCATION
-                                        )
-                                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                                            perms.add(Manifest.permission.BLUETOOTH_SCAN)
-                                            perms.add(Manifest.permission.BLUETOOTH_CONNECT)
-                                        }
-                                        permLauncher.launch(perms.toTypedArray())
-                                    }
-                                    .padding(horizontal = 12.dp, vertical = 8.dp)
-                            ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
-                                    Icon(
-                                        Icons.Outlined.Refresh,
-                                        contentDescription = "Refresh",
-                                        tint = SkyCyan,
-                                        modifier = Modifier.size(15.dp)
-                                    )
-                                    Text(
-                                        text = "Refresh",
-                                        color = TextBright,
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.Medium
-                                    )
-                                }
+                                Icon(
+                                    Icons.Outlined.Refresh,
+                                    contentDescription = "Refresh",
+                                    tint = SkyCyan,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Text(
+                                    text = "Sync",
+                                    color = TextBright,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1
+                                )
                             }
                         }
                     }
                 }
             },
             bottomBar = {
+                // Equal-width 5-tab Glass Bottom Dock so all 5 tabs always fit cleanly
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 12.dp)
+                        .navigationBarsPadding()
+                        .padding(horizontal = 12.dp, vertical = 8.dp)
                 ) {
-                    GlassSurface(
-                        shape = RoundedCornerShape(26.dp),
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(24.dp))
+                            .background(Brush.linearGradient(listOf(GlassFillTop, GlassFillBottom)))
+                            .border(
+                                1.dp,
+                                Brush.linearGradient(listOf(GlassBorderTop, GlassBorderBottom)),
+                                RoundedCornerShape(24.dp)
+                            )
+                            .padding(horizontal = 6.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceEvenly,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            KaelNavTab.entries.forEach { tab ->
-                                val selected = currentTab == tab
-                                val pillBrush = if (selected) {
-                                    Brush.linearGradient(
-                                        listOf(MintEmerald.copy(alpha = 0.28f), SkyCyan.copy(alpha = 0.16f))
+                        KaelNavTab.entries.forEach { tab ->
+                            val selected = currentTab == tab
+                            val pillBrush = if (selected) {
+                                Brush.linearGradient(
+                                    listOf(MintEmerald.copy(alpha = 0.28f), SkyCyan.copy(alpha = 0.16f))
+                                )
+                            } else {
+                                Brush.linearGradient(listOf(Color.Transparent, Color.Transparent))
+                            }
+                            Column(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(18.dp))
+                                    .background(pillBrush)
+                                    .then(
+                                        if (selected) Modifier.border(
+                                            1.dp,
+                                            MintEmerald.copy(alpha = 0.45f),
+                                            RoundedCornerShape(18.dp)
+                                        ) else Modifier
                                     )
-                                } else {
-                                    Brush.linearGradient(listOf(Color.Transparent, Color.Transparent))
-                                }
-                                Column(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(20.dp))
-                                        .background(pillBrush)
-                                        .then(
-                                            if (selected) Modifier.border(
-                                                1.dp,
-                                                MintEmerald.copy(alpha = 0.45f),
-                                                RoundedCornerShape(20.dp)
-                                            ) else Modifier
-                                        )
-                                        .clickable { currentTab = tab }
-                                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                                    horizontalAlignment = Alignment.CenterHorizontally
-                                ) {
-                                    Icon(
-                                        imageVector = tab.icon,
-                                        contentDescription = tab.label,
-                                        tint = if (selected) MintEmerald else TextSoft,
-                                        modifier = Modifier.size(20.dp)
-                                    )
-                                    Spacer(modifier = Modifier.height(3.dp))
-                                    Text(
-                                        text = tab.label,
-                                        color = if (selected) TextBright else TextDim,
-                                        fontSize = 11.sp,
-                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                                        maxLines = 1
-                                    )
-                                }
+                                    .clickable { currentTab = tab }
+                                    .padding(horizontal = 2.dp, vertical = 7.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally
+                            ) {
+                                Icon(
+                                    imageVector = tab.icon,
+                                    contentDescription = tab.label,
+                                    tint = if (selected) MintEmerald else TextSoft,
+                                    modifier = Modifier.size(19.dp)
+                                )
+                                Spacer(modifier = Modifier.height(2.dp))
+                                Text(
+                                    text = tab.label,
+                                    color = if (selected) TextBright else TextDim,
+                                    fontSize = 10.sp,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
                             }
                         }
                     }
@@ -536,11 +595,26 @@ fun KaelGlassRoot(
                         vpnActive = vpnActive,
                         lanMulticastActive = lanMulticastActive,
                         ownedProxyActive = ownedProxyActive,
+                        fileServerActive = fileServerActive,
                         isScanningWifiDevices = isScanningWifiDevices,
-                        phoneWifiIp = wifiSnap.ipAddress,
+                        phoneWifiIp = hotspotMonitor.getPrimaryLanIp(),
+                        transferStatus = transferStatus,
+                        receivedFiles = receivedFiles,
                         packetFlows = packetFlows,
                         hotspotClients = hotspotClients,
                         ifaceStats = ifaceStats,
+                        onSendFileToDevice = { targetIp ->
+                            selectedTargetIpForFile = targetIp
+                            filePickerLauncher.launch("*/*")
+                        },
+                        onShareLanLink = { link ->
+                            val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                                type = "text/plain"
+                                putExtra(Intent.EXTRA_SUBJECT, "KAEL MobLab Wi-Fi File Drop")
+                                putExtra(Intent.EXTRA_TEXT, "Download or send files on our Wi-Fi at: $link")
+                            }
+                            context.startActivity(Intent.createChooser(sendIntent, "Share Wi-Fi File Drop Link"))
+                        },
                         onToggleVpn = {
                             if (vpnActive) {
                                 val stopIntent = Intent(context, KaelVpnPacketService::class.java).apply {
@@ -664,9 +738,9 @@ fun FindBetterSignalGlassView(
                     ScoreRingGauge(score = bestScore, color = scoreColor(bestScore))
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = recommendation.bestMeasuredConnection,
+                            text = recommendation.bestMeasuredConnection.replace("\"", ""),
                             color = TextBright,
-                            fontSize = 16.sp,
+                            fontSize = 15.sp,
                             fontWeight = FontWeight.Bold
                         )
                         Spacer(modifier = Modifier.height(4.dp))
@@ -772,7 +846,7 @@ fun FindBetterSignalGlassView(
                                 fontWeight = FontWeight.Bold
                             )
                             Text(
-                                text = "${wifiSnap.currentSsid} • ${wifiSnap.rssiDbm?.let { "$it dBm" } ?: "Off"}",
+                                text = "${wifiSnap.currentSsid.replace("\"", "")} • ${wifiSnap.rssiDbm?.let { "$it dBm" } ?: "Off"}",
                                 color = TextSoft,
                                 fontSize = 11.sp,
                                 maxLines = 1,
@@ -1061,7 +1135,7 @@ fun RadiosGlassView(
                 badgeText = "${wifiSnap.nearbyAps.size} Networks",
                 badgeColor = MintEmerald
             ) {
-                GlassKVRow("Connected Network", wifiSnap.currentSsid)
+                GlassKVRow("Connected Network", wifiSnap.currentSsid.replace("\"", ""))
                 GlassKVRow("Wi-Fi Security", wifiSnap.securityPosture)
                 GlassKVRow("Phone IP / Router IP", "${wifiSnap.ipAddress} / ${wifiSnap.gatewayIp}")
 
@@ -1155,17 +1229,24 @@ fun SecurityAndHotspotGlassView(
     vpnActive: Boolean,
     lanMulticastActive: Boolean,
     ownedProxyActive: Boolean,
+    fileServerActive: Boolean,
     isScanningWifiDevices: Boolean,
     phoneWifiIp: String,
+    transferStatus: String?,
+    receivedFiles: List<ReceivedFileRecord>,
     packetFlows: List<PacketFlowRecord>,
     hotspotClients: List<HotspotClientRecord>,
     ifaceStats: List<InterfaceTrafficStat>,
+    onSendFileToDevice: (String) -> Unit,
+    onShareLanLink: (String) -> Unit,
     onToggleVpn: () -> Unit,
     onToggleLanMulticast: () -> Unit,
     onToggleOwnedProxy: () -> Unit,
     onClearFlows: () -> Unit,
     onRefreshHotspot: () -> Unit
 ) {
+    val dropPortalUrl = "http://$phoneWifiIp:8080"
+
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
@@ -1173,45 +1254,97 @@ fun SecurityAndHotspotGlassView(
         verticalArrangement = Arrangement.spacedBy(14.dp),
         contentPadding = PaddingValues(bottom = 16.dp)
     ) {
-        // 1. All Devices Connected to My Wi-Fi & Hotspot (254-Host Active Scanner)
+        // 1. All Devices Connected to My Wi-Fi & Hotspot + 1-Tap Send File
         item {
             GlassCard(
                 title = "Devices on My Wi-Fi & Hotspot",
-                subtitle = "Sweeps all 254 IP addresses on your Wi-Fi or Hotspot to find every connected device",
+                subtitle = "Scan your Wi-Fi or Hotspot and tap 'Send File' on any device to transfer files",
                 badgeText = if (isScanningWifiDevices) "Scanning..." else "${hotspotClients.size} Found",
                 badgeColor = MintEmerald
             ) {
-                Button(
-                    onClick = onRefreshHotspot,
-                    enabled = !isScanningWifiDevices,
-                    shape = RoundedCornerShape(16.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = SkyCyan,
-                        contentColor = DeepBase
-                    ),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(46.dp)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Icon(Icons.Outlined.Devices, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = if (isScanningWifiDevices) "Scanning 254 Wi-Fi Addresses..." else "Scan All Connected Wi-Fi Devices",
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 13.sp
-                    )
+                    Button(
+                        onClick = onRefreshHotspot,
+                        enabled = !isScanningWifiDevices,
+                        shape = RoundedCornerShape(14.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = SkyCyan,
+                            contentColor = DeepBase
+                        ),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(44.dp)
+                    ) {
+                        Icon(Icons.Outlined.Devices, contentDescription = null, modifier = Modifier.size(17.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = if (isScanningWifiDevices) "Scanning Wi-Fi..." else "Scan Wi-Fi Devices",
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 12.sp
+                        )
+                    }
+
+                    OutlinedButton(
+                        onClick = { onSendFileToDevice("") },
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.height(44.dp)
+                    ) {
+                        Icon(Icons.Outlined.UploadFile, contentDescription = null, tint = MintEmerald, modifier = Modifier.size(17.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Send File", color = MintEmerald, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+
+                if (transferStatus != null) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(MintEmerald.copy(alpha = 0.15f))
+                            .border(1.dp, MintEmerald.copy(alpha = 0.4f), RoundedCornerShape(12.dp))
+                            .padding(10.dp)
+                    ) {
+                        Column {
+                            Text(text = transferStatus, color = TextBright, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "Wi-Fi Drop Link: $dropPortalUrl",
+                                    color = SkyCyan,
+                                    fontSize = 11.sp,
+                                    fontFamily = FontFamily.Monospace
+                                )
+                                Text(
+                                    text = "Share Link",
+                                    color = WarmAmber,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.clickable { onShareLanLink(dropPortalUrl) }
+                                )
+                            }
+                        }
+                    }
                 }
 
                 Spacer(modifier = Modifier.height(10.dp))
 
                 if (hotspotClients.isEmpty()) {
                     Text(
-                        text = "Tap 'Scan All Connected Wi-Fi Devices' above to discover every phone, laptop, smart TV, and router on your current Wi-Fi or Hotspot.",
+                        text = "Tap 'Scan Wi-Fi Devices' above to find every phone, laptop, smart TV, and router on your current Wi-Fi or Hotspot.",
                         color = TextSoft,
                         fontSize = 12.sp
                     )
                 } else {
                     hotspotClients.forEach { client ->
+                        val isMe = client.reachabilityState == "THIS PHONE"
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -1228,27 +1361,62 @@ fun SecurityAndHotspotGlassView(
                             ) {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier.weight(1f)
                                 ) {
                                     Icon(
-                                        imageVector = if (client.reachabilityState == "THIS PHONE") Icons.Outlined.PhoneAndroid else Icons.Outlined.Devices,
+                                        imageVector = if (isMe) Icons.Outlined.PhoneAndroid else Icons.Outlined.Devices,
                                         contentDescription = null,
-                                        tint = if (client.reachabilityState == "THIS PHONE") SkyCyan else MintEmerald,
+                                        tint = if (isMe) SkyCyan else MintEmerald,
                                         modifier = Modifier.size(18.dp)
                                     )
-                                    Text(
-                                        text = client.ipAddress,
-                                        color = TextBright,
-                                        fontSize = 14.sp,
-                                        fontWeight = FontWeight.Bold
-                                    )
+                                    Column {
+                                        Text(
+                                            text = client.ipAddress,
+                                            color = TextBright,
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                        Text(
+                                            text = "${client.reachabilityState}${client.rttMs?.let { " • ${it}ms" } ?: ""}",
+                                            color = if (isMe) SkyCyan else MintEmerald,
+                                            fontSize = 11.sp
+                                        )
+                                    }
                                 }
-                                GlassPill(
-                                    text = "${client.reachabilityState}${client.rttMs?.let { " • ${it}ms" } ?: ""}",
-                                    color = if (client.reachabilityState == "THIS PHONE") SkyCyan else MintEmerald
-                                )
+
+                                if (!isMe) {
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(MintEmerald.copy(alpha = 0.2f))
+                                            .border(1.dp, MintEmerald.copy(alpha = 0.55f), RoundedCornerShape(12.dp))
+                                            .clickable { onSendFileToDevice(client.ipAddress) }
+                                            .padding(horizontal = 12.dp, vertical = 7.dp)
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                        ) {
+                                            Icon(
+                                                Icons.Outlined.Send,
+                                                contentDescription = "Send File",
+                                                tint = MintEmerald,
+                                                modifier = Modifier.size(14.dp)
+                                            )
+                                            Text(
+                                                text = "Send File",
+                                                color = TextBright,
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                        }
+                                    }
+                                } else {
+                                    GlassPill(text = "THIS PHONE", color = SkyCyan)
+                                }
                             }
-                            Spacer(modifier = Modifier.height(4.dp))
+                            Spacer(modifier = Modifier.height(6.dp))
                             Text(
                                 text = client.observedTrafficNote,
                                 color = TextBright,
@@ -1263,6 +1431,23 @@ fun SecurityAndHotspotGlassView(
                         }
                     }
                 }
+
+                if (receivedFiles.isNotEmpty()) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Text(
+                        text = "Files Received Over Wi-Fi (${receivedFiles.size})",
+                        color = MintEmerald,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    receivedFiles.forEach { rf ->
+                        GlassKVRow(
+                            "${rf.fileName} (from ${rf.senderIp})",
+                            "${rf.sizeBytes / 1024} KB"
+                        )
+                    }
+                }
             }
         }
 
@@ -1275,7 +1460,6 @@ fun SecurityAndHotspotGlassView(
                 badgeText = if (activeModes > 0) "$activeModes Active" else "Ready",
                 badgeColor = if (activeModes > 0) MintEmerald else TextDim
             ) {
-                // Mode A: This Phone VPN Capture
                 PacketToggleRow(
                     title = "1. This Phone's Packets (Local VPN)",
                     description = "Captures DNS domains, HTTPS server names (SNI), and IP/port headers from this phone",
@@ -1285,7 +1469,6 @@ fun SecurityAndHotspotGlassView(
 
                 Spacer(modifier = Modifier.height(8.dp))
 
-                // Mode B: Other Wi-Fi Devices Broadcast Packets (mDNS / SSDP)
                 PacketToggleRow(
                     title = "2. Other Wi-Fi Devices' Broadcast Packets",
                     description = "Captures live mDNS (UDP 5353) and SSDP (UDP 1900) discovery packets sent by other devices on your Wi-Fi",
@@ -1295,10 +1478,9 @@ fun SecurityAndHotspotGlassView(
 
                 Spacer(modifier = Modifier.height(8.dp))
 
-                // Mode C: Owned-Device Diagnostic Proxy (Port 8888)
                 PacketToggleRow(
                     title = "3. My Other Devices' Web Traffic (Opt-In Proxy)",
-                    description = "On your other phone/laptop, set Wi-Fi Proxy to ${if (phoneWifiIp != "N/A") phoneWifiIp else "<Phone-IP>"} : 8888 to see all its domains & data packets here",
+                    description = "On your other phone/laptop, set Wi-Fi Proxy to $phoneWifiIp : 8888 to see all its domains & data packets here",
                     isActive = ownedProxyActive,
                     onToggle = onToggleOwnedProxy
                 )
@@ -1323,7 +1505,7 @@ fun SecurityAndHotspotGlassView(
 
                 if (packetFlows.isEmpty()) {
                     Text(
-                        text = "Turn on any of the 3 switches above to start seeing live data packets from this phone and your other Wi-Fi/Hotspot devices.",
+                        text = "Turn on any of the 3 switches above (or send a file over Wi-Fi) to see live data packets.",
                         color = TextSoft,
                         fontSize = 12.sp
                     )
@@ -1914,7 +2096,7 @@ private fun friendlyConnectionSummary(
     wifi: WifiSnapshot,
     cell: CellularSnapshot
 ): String = when {
-    wifi.isConnected -> "Connected to ${wifi.currentSsid} (${wifi.bandLabel})"
+    wifi.isConnected -> "Connected to ${wifi.currentSsid.replace("\"", "")} (${wifi.bandLabel})"
     cell.permissionGranted -> "Mobile Data • ${cell.activeOperator} (${cell.networkTypeLabel})"
     else -> perf?.activeTransport ?: "Checking connection..."
 }
@@ -1958,6 +2140,30 @@ private fun formatBytes(bytes: Long): String = when {
     else -> "$bytes B"
 }
 
+private fun copyUriToStagingFile(context: Context, uri: Uri): Pair<File, String>? {
+    return try {
+        var displayName = "shared_file_${System.currentTimeMillis()}"
+        context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+            val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            if (nameIdx >= 0 && cursor.moveToFirst()) {
+                displayName = cursor.getString(nameIdx) ?: displayName
+            }
+        }
+        val cleanName = displayName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+        val stagingDir = File(context.cacheDir, "kael_wifi_share")
+        if (!stagingDir.exists()) stagingDir.mkdirs()
+        val destFile = File(stagingDir, cleanName)
+        context.contentResolver.openInputStream(uri)?.use { input ->
+            FileOutputStream(destFile).use { output ->
+                input.copyTo(output, 16384)
+            }
+        }
+        destFile to displayName
+    } catch (_: Exception) {
+        null
+    }
+}
+
 private fun saveSurveyReportToFile(
     context: android.content.Context,
     cell: CellularSnapshot,
@@ -1972,13 +2178,13 @@ private fun saveSurveyReportToFile(
         append("{\n")
         append("  \"product\": \"KAEL MobLab\",\n")
         append("  \"timestampMs\": ${System.currentTimeMillis()},\n")
-        append("  \"bestMeasuredConnection\": \"${rec.bestMeasuredConnection}\",\n")
+        append("  \"bestMeasuredConnection\": \"${rec.bestMeasuredConnection.replace("\"", "'")}\",\n")
         append("  \"mostStableLocation\": \"${rec.mostStableLocation}\",\n")
         append("  \"reasoning\": \"${rec.primaryReasoning.replace("\"", "'")}\",\n")
         append("  \"cellularOperator\": \"${cell.activeOperator}\",\n")
         append("  \"cellularTech\": \"${cell.networkTypeLabel}\",\n")
         append("  \"cellularRsrpDbm\": ${cell.primaryRsrpDbm ?: "null"},\n")
-        append("  \"wifiSsid\": \"${wifi.currentSsid}\",\n")
+        append("  \"wifiSsid\": \"${wifi.currentSsid.replace("\"", "'")}\",\n")
         append("  \"wifiRssiDbm\": ${wifi.rssiDbm ?: "null"},\n")
         append("  \"latencyMs\": ${perf?.latencyMs ?: "null"},\n")
         append("  \"packetLossPercent\": ${perf?.packetLossPercent ?: 0.0},\n")

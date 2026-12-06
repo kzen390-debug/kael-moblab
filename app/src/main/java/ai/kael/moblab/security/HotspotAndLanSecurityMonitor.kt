@@ -6,34 +6,54 @@ import ai.kael.moblab.model.PacketFlowRecord
 import android.content.Context
 import android.net.wifi.WifiManager
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
-import java.io.BufferedReader
-import java.io.File
-import java.io.InputStream
-import java.io.InputStreamReader
-import java.io.OutputStream
+import java.io.*
 import java.net.*
+import java.net.URLDecoder
 import java.util.Collections
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+
+data class ReceivedFileRecord(
+    val fileName: String,
+    val senderIp: String,
+    val sizeBytes: Long,
+    val savedPath: String,
+    val timestampMs: Long
+)
 
 class HotspotAndLanSecurityMonitor(private val context: Context? = null) {
 
     private val packetSeq = AtomicLong(50000)
     private var multicastJob: Job? = null
     private var proxyJob: Job? = null
+    private var fileServerJob: Job? = null
     private var proxyServerSocket: ServerSocket? = null
+    private var fileServerSocket: ServerSocket? = null
+
     val isLanCaptureRunning = AtomicBoolean(false)
     val isOwnedDeviceProxyRunning = AtomicBoolean(false)
+    val isFileServerRunning = AtomicBoolean(false)
+
+    @Volatile
+    var stagedFile: File? = null
+    @Volatile
+    var stagedFileName: String = ""
+    @Volatile
+    var targetDeviceIp: String = ""
+
+    private val _receivedFiles = MutableStateFlow<List<ReceivedFileRecord>>(emptyList())
+    val receivedFiles: StateFlow<List<ReceivedFileRecord>> = _receivedFiles
+
+    private val _transferStatus = MutableStateFlow<String?>(null)
+    val transferStatus: StateFlow<String?> = _transferStatus
 
     /**
      * Full Active Wi-Fi & Hotspot Device Scanner:
-     * 1. Reads kernel neighbor table (`ip neigh` and `/proc/net/arp`).
-     * 2. Detects active Wi-Fi and Hotspot `/24` subnets from `NetworkInterface`.
-     * 3. Runs a fast concurrent 254-host sweep across the active `/24` subnet using ICMP + TCP port probes
-     *    (80, 443, 53, 8009 Cast, 62078 Apple, 445 SMB, 22 SSH) to discover every connected Wi-Fi device
-     *    even on Android 11+ where `/proc/net/arp` is restricted.
+     * Sweeps all 254 IP addresses on active Wi-Fi/Hotspot /24 subnets + ip neigh + /proc/net/arp.
      */
     suspend fun scanHotspotAndSubnetClients(): List<HotspotClientRecord> = withContext(Dispatchers.IO) {
         val clients = linkedMapOf<String, HotspotClientRecord>()
@@ -65,7 +85,7 @@ class HotspotAndLanSecurityMonitor(private val context: Context? = null) {
             }
         } catch (_: Exception) {}
 
-        // 2. Query `/proc/net/arp` when available
+        // 2. Query `/proc/net/arp`
         try {
             val arpFile = File("/proc/net/arp")
             if (arpFile.exists() && arpFile.canRead()) {
@@ -90,7 +110,7 @@ class HotspotAndLanSecurityMonitor(private val context: Context? = null) {
             }
         } catch (_: Exception) {}
 
-        // 3. Active /24 Subnet Sweep for all local Wi-Fi & Hotspot interfaces
+        // 3. Active /24 Subnet Sweep
         val localSubnets = findActiveIPv4Subnets()
         val semaphore = Semaphore(48)
 
@@ -99,7 +119,6 @@ class HotspotAndLanSecurityMonitor(private val context: Context? = null) {
             if (prefix.isBlank()) continue
             val isHotspotIface = ifaceName.startsWith("ap") || ifaceName.startsWith("softap") || ifaceName == "wlan1" || ifaceName.startsWith("rndis")
 
-            // Add this phone itself first
             clients[myIp] = HotspotClientRecord(
                 ipAddress = myIp,
                 macAddress = "This Android Phone",
@@ -160,13 +179,14 @@ class HotspotAndLanSecurityMonitor(private val context: Context? = null) {
             }
         } catch (_: Exception) {}
 
-        val quickPorts = intArrayOf(53, 80, 443, 8009, 62078, 445, 22)
+        val quickPorts = intArrayOf(8080, 53, 80, 443, 8009, 62078, 445, 22)
         for (port in quickPorts) {
             try {
                 Socket().use { s ->
                     s.connect(InetSocketAddress(ip, port), 110)
                     reachable = true
                     openRole = when (port) {
+                        8080 -> "KAEL MobLab Peer / File Drop Ready"
                         53 -> "Wi-Fi Router / DNS Gateway"
                         8009 -> "Smart TV / Google Cast Device"
                         62078 -> "iPhone / iPad (iOS Device)"
@@ -230,6 +250,307 @@ class HotspotAndLanSecurityMonitor(private val context: Context? = null) {
         return result
     }
 
+    fun getPrimaryLanIp(): String {
+        val subnets = findActiveIPv4Subnets()
+        return subnets.firstOrNull()?.second ?: "127.0.0.1"
+    }
+
+    /**
+     * Starts the built-in Wi-Fi & Hotspot File Transfer Server on Port 8080.
+     * Supports:
+     * 1. Direct P2P file push (`POST /kael-drop`) from another KAEL MobLab device or web browser.
+     * 2. Instant browser download (`GET /download`) and web portal (`GET /`) so ANY device on the Wi-Fi
+     *    (phone, PC, iPhone, Smart TV) can download the file you sent or upload a file back to your phone.
+     */
+    fun startLanFileServer(scope: CoroutineScope, port: Int = 8080) {
+        if (isFileServerRunning.getAndSet(true)) return
+        fileServerJob = scope.launch(Dispatchers.IO) {
+            try {
+                val server = ServerSocket(port)
+                fileServerSocket = server
+                while (isActive && isFileServerRunning.get()) {
+                    val client = try { server.accept() } catch (_: Exception) { break }
+                    launch(Dispatchers.IO) {
+                        handleFileServerClient(client)
+                    }
+                }
+            } catch (_: Exception) {
+            } finally {
+                try { fileServerSocket?.close() } catch (_: Exception) {}
+                fileServerSocket = null
+                isFileServerRunning.set(false)
+            }
+        }
+    }
+
+    fun stopLanFileServer() {
+        isFileServerRunning.set(false)
+        try { fileServerSocket?.close() } catch (_: Exception) {}
+        fileServerJob?.cancel()
+        fileServerJob = null
+    }
+
+    /**
+     * Stages a selected file and attempts a direct push to `targetIp:8080/kael-drop`.
+     * Also makes the file immediately downloadable from `http://<phone-ip>:8080/download`.
+     */
+    suspend fun sendFileToWifiDevice(
+        scope: CoroutineScope,
+        targetIp: String,
+        file: File,
+        displayName: String
+    ): String = withContext(Dispatchers.IO) {
+        stagedFile = file
+        stagedFileName = displayName
+        targetDeviceIp = targetIp
+
+        if (!isFileServerRunning.get()) {
+            startLanFileServer(scope, 8080)
+        }
+
+        val myIp = getPrimaryLanIp()
+        _transferStatus.value = "Sending $displayName to $targetIp..."
+
+        // 1. Try direct P2P push if the target device is running KAEL MobLab on port 8080
+        var directPushSucceeded = false
+        if (targetIp.isNotBlank() && targetIp != myIp) {
+            try {
+                val url = URL("http://$targetIp:8080/kael-drop")
+                val conn = (url.openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 2500
+                    readTimeout = 15000
+                    requestMethod = "POST"
+                    doOutput = true
+                    setRequestProperty("X-File-Name", URLEncoder.encode(displayName, "UTF-8"))
+                    setRequestProperty("Content-Type", "application/octet-stream")
+                    setFixedLengthStreamingMode(file.length())
+                }
+                file.inputStream().use { input ->
+                    conn.outputStream.use { output ->
+                        input.copyTo(output, 16384)
+                    }
+                }
+                val code = conn.responseCode
+                conn.disconnect()
+                if (code in 200..299) {
+                    directPushSucceeded = true
+                }
+            } catch (_: Exception) {}
+        }
+
+        KaelVpnPacketService.appendFlowRecord(
+            PacketFlowRecord(
+                id = packetSeq.incrementAndGet(),
+                timestampMs = System.currentTimeMillis(),
+                protocol = "FILE/LAN",
+                sourceIp = myIp,
+                sourcePort = 8080,
+                destIp = targetIp.ifBlank { "Wi-Fi LAN" },
+                destPort = 8080,
+                packetBytes = file.length().toInt(),
+                dnsQueryDomain = "File Share: $displayName (${file.length() / 1024} KB)",
+                tlsSniHostname = null,
+                direction = "OTHER DEVICE ($targetIp)"
+            )
+        )
+
+        val msg = if (directPushSucceeded) {
+            "Delivered '$displayName' directly to $targetIp! (Also active at http://$myIp:8080)"
+        } else {
+            "Ready for $targetIp! Open http://$myIp:8080 on $targetIp to download '$displayName' or send files back."
+        }
+        _transferStatus.value = msg
+        msg
+    }
+
+    private fun handleFileServerClient(socket: Socket) {
+        socket.use { client ->
+            client.soTimeout = 15000
+            val remoteIp = client.inetAddress?.hostAddress ?: "Wi-Fi-Device"
+            val input = BufferedInputStream(client.getInputStream())
+            val output = BufferedOutputStream(client.getOutputStream())
+
+            val requestLine = readAsciiLine(input) ?: return
+            val parts = requestLine.split(" ")
+            if (parts.size < 2) return
+            val method = parts[0].uppercase()
+            val path = parts[1]
+
+            var contentLength = 0L
+            var rawFileName = "received_${System.currentTimeMillis()}.bin"
+            while (true) {
+                val line = readAsciiLine(input) ?: break
+                if (line.isEmpty()) break
+                if (line.startsWith("Content-Length:", true)) {
+                    contentLength = line.substringAfter(":").trim().toLongOrNull() ?: 0L
+                } else if (line.startsWith("X-File-Name:", true)) {
+                    val enc = line.substringAfter(":").trim()
+                    rawFileName = try { URLDecoder.decode(enc, "UTF-8") } catch (_: Exception) { enc }
+                }
+            }
+
+            if (method == "POST" && path.startsWith("/kael-drop")) {
+                val safeName = rawFileName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+                val dir = File(context?.getExternalFilesDir(null) ?: context?.filesDir ?: File("/sdcard/Download"), "KAEL_Received")
+                if (!dir.exists()) dir.mkdirs()
+                val outFile = File(dir, safeName)
+
+                var remaining = contentLength
+                FileOutputStream(outFile).use { fos ->
+                    val buf = ByteArray(16384)
+                    while (remaining > 0) {
+                        val toRead = minOf(buf.size.toLong(), remaining).toInt()
+                        val n = input.read(buf, 0, toRead)
+                        if (n <= 0) break
+                        fos.write(buf, 0, n)
+                        remaining -= n
+                    }
+                }
+
+                val rec = ReceivedFileRecord(
+                    fileName = safeName,
+                    senderIp = remoteIp,
+                    sizeBytes = outFile.length(),
+                    savedPath = outFile.absolutePath,
+                    timestampMs = System.currentTimeMillis()
+                )
+                _receivedFiles.value = (listOf(rec) + _receivedFiles.value).take(30)
+                _transferStatus.value = "Received '$safeName' (${outFile.length() / 1024} KB) from $remoteIp"
+
+                KaelVpnPacketService.appendFlowRecord(
+                    PacketFlowRecord(
+                        id = packetSeq.incrementAndGet(),
+                        timestampMs = System.currentTimeMillis(),
+                        protocol = "FILE/RECV",
+                        sourceIp = remoteIp,
+                        sourcePort = client.port,
+                        destIp = getPrimaryLanIp(),
+                        destPort = 8080,
+                        packetBytes = outFile.length().toInt(),
+                        dnsQueryDomain = "Received File: $safeName (${outFile.length() / 1024} KB)",
+                        tlsSniHostname = null,
+                        direction = "OTHER DEVICE ($remoteIp)"
+                    )
+                )
+
+                val resp = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nOK"
+                output.write(resp.toByteArray())
+                output.flush()
+                return
+            }
+
+            if (method == "GET" && path.startsWith("/download")) {
+                val file = stagedFile
+                if (file == null || !file.exists()) {
+                    val body = "No file is currently staged for download.".toByteArray()
+                    val header = "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: ${body.size}\r\n\r\n"
+                    output.write(header.toByteArray())
+                    output.write(body)
+                    output.flush()
+                    return
+                }
+                val cleanName = stagedFileName.ifBlank { file.name }.replace("\"", "")
+                val header = buildString {
+                    append("HTTP/1.1 200 OK\r\n")
+                    append("Content-Type: application/octet-stream\r\n")
+                    append("Content-Disposition: attachment; filename=\"$cleanName\"\r\n")
+                    append("Content-Length: ${file.length()}\r\n")
+                    append("Connection: close\r\n\r\n")
+                }
+                output.write(header.toByteArray())
+                file.inputStream().use { fis ->
+                    fis.copyTo(output, 16384)
+                }
+                output.flush()
+
+                _transferStatus.value = "Device $remoteIp downloaded '$cleanName' (${file.length() / 1024} KB)"
+                KaelVpnPacketService.appendFlowRecord(
+                    PacketFlowRecord(
+                        id = packetSeq.incrementAndGet(),
+                        timestampMs = System.currentTimeMillis(),
+                        protocol = "FILE/SEND",
+                        sourceIp = getPrimaryLanIp(),
+                        sourcePort = 8080,
+                        destIp = remoteIp,
+                        destPort = client.port,
+                        packetBytes = file.length().toInt(),
+                        dnsQueryDomain = "Downloaded by $remoteIp: $cleanName",
+                        tlsSniHostname = null,
+                        direction = "OTHER DEVICE ($remoteIp)"
+                    )
+                )
+                return
+            }
+
+            // Default GET / : Render clean Glassmorphism Web Portal for sending & receiving files
+            val file = stagedFile
+            val fileSection = if (file != null && file.exists()) {
+                """
+                <div class="card">
+                  <h3>File Ready from KAEL MobLab Phone</h3>
+                  <p><b>${stagedFileName.ifBlank { file.name }}</b> (${file.length() / 1024} KB)</p>
+                  <a class="btn" href="/download">Download File to This Device</a>
+                </div>
+                """
+            } else {
+                """
+                <div class="card">
+                  <h3>No File Selected on Phone Yet</h3>
+                  <p>Pick a file in KAEL MobLab on your phone to download it here, or send a file from this device below.</p>
+                </div>
+                """
+            }
+
+            val html = """
+                <!DOCTYPE html>
+                <html>
+                <head>
+                  <meta charset="utf-8"/>
+                  <meta name="viewport" content="width=device-width,initial-scale=1"/>
+                  <title>KAEL MobLab Wi-Fi File Share</title>
+                  <style>
+                    body { background:#060913; color:#F8FAFC; font-family:system-ui,-apple-system,sans-serif; padding:24px; max-width:540px; margin:0 auto; }
+                    .card { background:rgba(255,255,255,0.08); border:1px solid rgba(255,255,255,0.2); border-radius:20px; padding:20px; margin-bottom:18px; }
+                    .btn { display:inline-block; background:#34D399; color:#060913; font-weight:700; padding:12px 20px; border-radius:12px; text-decoration:none; border:none; cursor:pointer; width:100%; box-sizing:border-box; text-align:center; margin-top:10px; }
+                    input[type=file] { margin:12px 0; color:#CBD5E1; width:100%; }
+                    #status { color:#38BDF8; margin-top:10px; font-size:14px; }
+                  </style>
+                </head>
+                <body>
+                  <h2>KAEL MobLab • Wi-Fi File Drop</h2>
+                  $fileSection
+                  <div class="card">
+                    <h3>Send a File to KAEL MobLab Phone</h3>
+                    <input type="file" id="fInput"/>
+                    <button class="btn" onclick="sendFile()">Send File to Phone</button>
+                    <div id="status"></div>
+                  </div>
+                  <script>
+                    async function sendFile() {
+                      const el = document.getElementById('fInput');
+                      const st = document.getElementById('status');
+                      if (!el.files.length) { st.innerText = 'Select a file first.'; return; }
+                      const f = el.files[0];
+                      st.innerText = 'Sending ' + f.name + '...';
+                      const res = await fetch('/kael-drop', {
+                        method: 'POST',
+                        headers: { 'X-File-Name': encodeURIComponent(f.name) },
+                        body: f
+                      });
+                      st.innerText = res.ok ? ('Delivered ' + f.name + ' to phone!') : 'Transfer failed.';
+                    }
+                  </script>
+                </body>
+                </html>
+            """.trimIndent().toByteArray(Charsets.UTF_8)
+
+            val header = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${html.size}\r\nConnection: close\r\n\r\n"
+            output.write(header.toByteArray())
+            output.write(html)
+            output.flush()
+        }
+    }
+
     /**
      * Captures live LAN Multicast & Broadcast packets (mDNS UDP 5353 & SSDP UDP 1900)
      * transmitted by OTHER devices connected to the same Wi-Fi or Hotspot.
@@ -248,14 +569,12 @@ class HotspotAndLanSecurityMonitor(private val context: Context? = null) {
             var mdnsSocket: MulticastSocket? = null
             var ssdpSocket: DatagramSocket? = null
             try {
-                // 1. mDNS Multicast Socket (224.0.0.251:5353)
                 mdnsSocket = MulticastSocket(5353).apply {
                     reuseAddress = true
                     soTimeout = 1200
                     joinGroup(InetAddress.getByName("224.0.0.251"))
                 }
 
-                // 2. Send an SSDP M-SEARCH discovery query so Wi-Fi devices announce themselves immediately
                 ssdpSocket = DatagramSocket().apply {
                     soTimeout = 800
                 }
@@ -274,7 +593,6 @@ class HotspotAndLanSecurityMonitor(private val context: Context? = null) {
 
                 val buf = ByteArray(2048)
                 while (isActive && isLanCaptureRunning.get()) {
-                    // Read SSDP replies from other devices
                     try {
                         val dp = DatagramPacket(buf, buf.size)
                         ssdpSocket.receive(dp)
@@ -301,7 +619,6 @@ class HotspotAndLanSecurityMonitor(private val context: Context? = null) {
                     } catch (_: SocketTimeoutException) {
                     } catch (_: Exception) {}
 
-                    // Read mDNS broadcast packets from other devices
                     try {
                         val dp = DatagramPacket(buf, buf.size)
                         mdnsSocket.receive(dp)
@@ -341,12 +658,6 @@ class HotspotAndLanSecurityMonitor(private val context: Context? = null) {
         multicastJob = null
     }
 
-    /**
-     * Opt-In Owned-Device Diagnostic Proxy (Port 8888):
-     * When enabled, any other device owned by the user (on Hotspot or Wi-Fi) can set its
-     * Wi-Fi Proxy to `<this-phone-ip>:8888`. All HTTP/HTTPS traffic from that owned device
-     * routes through this phone and logs live packet headers, domain names, and byte counts.
-     */
     fun startOwnedDeviceProxy(scope: CoroutineScope, port: Int = 8888) {
         if (isOwnedDeviceProxyRunning.getAndSet(true)) return
         proxyJob = scope.launch(Dispatchers.IO) {
@@ -389,7 +700,6 @@ class HotspotAndLanSecurityMonitor(private val context: Context? = null) {
             val method = parts[0].uppercase()
             val target = parts[1]
 
-            // Consume headers
             var hostHeader: String? = null
             while (true) {
                 val line = readAsciiLine(input) ?: break
