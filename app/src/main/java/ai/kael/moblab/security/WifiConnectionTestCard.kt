@@ -16,6 +16,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
@@ -28,6 +29,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 
@@ -36,6 +38,7 @@ fun WifiConnectionTestCard(context: Context) {
     var ssid by remember { mutableStateOf("") }
     var passphrase by remember { mutableStateOf("") }
     var useWpa3 by remember { mutableStateOf(false) }
+    var authorized by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf("Enter a network you own or are authorized to test.") }
     var activeCallback by remember { mutableStateOf<ConnectivityManager.NetworkCallback?>(null) }
     val connectivityManager = remember(context) {
@@ -89,6 +92,10 @@ fun WifiConnectionTestCard(context: Context) {
                 RadioButton(selected = useWpa3, onClick = { useWpa3 = true })
                 Text("WPA3-Personal")
             }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Checkbox(checked = authorized, onCheckedChange = { authorized = it })
+                Text("I own this network or have explicit permission to test it.")
+            }
             Text(
                 status,
                 color = MaterialTheme.colorScheme.onSurface,
@@ -96,12 +103,14 @@ fun WifiConnectionTestCard(context: Context) {
             )
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(
-                    enabled = activeCallback == null &&
+                    enabled = authorized && activeCallback == null &&
                         WifiConnectionTestInput.validate(ssid, passphrase, Build.VERSION.SDK_INT) == null,
                     onClick = {
                         val validation = WifiConnectionTestInput.validate(ssid, passphrase, Build.VERSION.SDK_INT)
                         if (validation != null) {
                             status = validation
+                        } else if (!authorized) {
+                            status = "Confirm authorization before testing this network."
                         } else {
                             try {
                                 val specifierBuilder = WifiNetworkSpecifier.Builder().setSsid(ssid.trim())
