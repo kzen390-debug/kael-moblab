@@ -112,6 +112,8 @@ fun WifiLabScreen(wifiSnapshot: WifiSnapshot) {
 
         WifiHardwareDiagnosticsCard(hardwareAssessment)
 
+        WifiPmkidAuditCard(context)
+
         Card(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(22.dp),
@@ -359,4 +361,5 @@ private fun readWifiHardwareAssessment(context: Context): WifiHardwareAssessment
         connectedUsbDeviceCount = connectedCount
     )
 }
+
 
