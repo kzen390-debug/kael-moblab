@@ -2,6 +2,7 @@ package ai.kael.moblab.security
 
 import android.content.Context
 import android.net.Uri
+import android.os.SystemClock
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -58,6 +59,8 @@ internal fun WifiPmkidAuditCard(context: Context) {
     var permissionConfirmed by remember { mutableStateOf(false) }
     var isRunning by remember { mutableStateOf(false) }
     var progress by remember { mutableStateOf(0) }
+    var elapsedMillis by remember { mutableStateOf(0L) }
+    var auditStartedAtMillis by remember { mutableStateOf(0L) }
     var result by remember { mutableStateOf<WifiPmkidAuditResult?>(null) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var showRecoveredPassphrase by remember { mutableStateOf(false) }
@@ -70,6 +73,7 @@ internal fun WifiPmkidAuditCard(context: Context) {
         result = null
         errorMessage = null
         progress = 0
+        elapsedMillis = 0L
         showRecoveredPassphrase = false
         captureName = uri?.lastPathSegment?.substringAfterLast('/') ?: "No capture selected"
         if (uri != null) {
@@ -99,6 +103,7 @@ internal fun WifiPmkidAuditCard(context: Context) {
         result = null
         errorMessage = null
         progress = 0
+        elapsedMillis = 0L
     }
 
     Card(
@@ -129,7 +134,7 @@ internal fun WifiPmkidAuditCard(context: Context) {
             Text(captureName, color = Color(0xFF9AAAC0))
             if (captures.isNotEmpty()) {
                 Text(
-                    "${captures.size} supported PMKID record(s) loaded — select the target below. Import is limited to the first 500 valid records.",
+                    "${captures.size} supported PMKID record(s) loaded â select the target below. Import is limited to the first 500 valid records.",
                     color = Color(0xFF9AAAC0)
                 )
                 LazyColumn(
@@ -142,11 +147,12 @@ internal fun WifiPmkidAuditCard(context: Context) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clickable {
+                                .clickable(enabled = !isRunning) {
                                     selectedCaptureIndex = index
                                     result = null
                                     errorMessage = null
                                     progress = 0
+                                    elapsedMillis = 0L
                                     showRecoveredPassphrase = false
                                 }
                                 .padding(vertical = 4.dp),
@@ -155,12 +161,16 @@ internal fun WifiPmkidAuditCard(context: Context) {
                             RadioButton(
                                 selected = selectedCaptureIndex == index,
                                 onClick = {
-                                    selectedCaptureIndex = index
-                                    result = null
-                                    errorMessage = null
-                                    progress = 0
-                                    showRecoveredPassphrase = false
-                                }
+                                    if (!isRunning) {
+                                        selectedCaptureIndex = index
+                                        result = null
+                                        errorMessage = null
+                                        progress = 0
+                                        elapsedMillis = 0L
+                                        showRecoveredPassphrase = false
+                                    }
+                                },
+                                enabled = !isRunning
                             )
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
@@ -169,7 +179,7 @@ internal fun WifiPmkidAuditCard(context: Context) {
                                     fontWeight = FontWeight.SemiBold
                                 )
                                 Text(
-                                    "AP ${candidate.accessPointMac}  •  Client ${candidate.clientMac}",
+                                    "AP ${candidate.accessPointMac}  â¢  Client ${candidate.clientMac}",
                                     color = Color(0xFF9AAAC0),
                                     style = MaterialTheme.typography.bodySmall
                                 )
@@ -179,10 +189,13 @@ internal fun WifiPmkidAuditCard(context: Context) {
                 }
                 selectedCapture?.let { target ->
                     Text(
-                        "Selected target: ${target.ssidText}  •  AP ${target.accessPointMac}",
+                        "Selected target: ${target.ssidText}  â¢  AP ${target.accessPointMac}",
                         color = MaterialTheme.colorScheme.primary,
                         fontWeight = FontWeight.SemiBold
                     )
+                    if (isRunning) {
+                        Text("TARGET LOCKED — this capture cannot be changed until the audit stops.", color = Color(0xFFFFC56D), style = MaterialTheme.typography.bodySmall)
+                    }
                 }
             }
             Button(
@@ -212,6 +225,8 @@ internal fun WifiPmkidAuditCard(context: Context) {
                         result = null
                         errorMessage = null
                         progress = 0
+                        elapsedMillis = 0L
+                        auditStartedAtMillis = SystemClock.elapsedRealtime()
                         showRecoveredPassphrase = false
                         isRunning = true
                         auditJob = scope.launch {
@@ -226,10 +241,14 @@ internal fun WifiPmkidAuditCard(context: Context) {
                                             candidates = reader.lineSequence(),
                                             maxCandidates = PMKID_CANDIDATE_LIMIT,
                                             isCancelled = { currentJob?.isActive == false },
-                                            onProgress = { tested -> progress = tested }
+                                            onProgress = { tested ->
+                                                progress = tested
+                                                elapsedMillis = (SystemClock.elapsedRealtime() - auditStartedAtMillis).coerceAtLeast(0L)
+                                            }
                                         )
                                     }
                                 }
+                                elapsedMillis = (SystemClock.elapsedRealtime() - auditStartedAtMillis).coerceAtLeast(0L)
                                 result = auditResult
                             } catch (cancelled: CancellationException) {
                                 result = WifiPmkidAuditResult(
@@ -241,6 +260,7 @@ internal fun WifiPmkidAuditCard(context: Context) {
                             } catch (error: Exception) {
                                 errorMessage = error.localizedMessage ?: "The offline audit could not be completed."
                             } finally {
+                                elapsedMillis = (SystemClock.elapsedRealtime() - auditStartedAtMillis).coerceAtLeast(0L)
                                 isRunning = false
                                 auditJob = null
                             }
@@ -262,9 +282,15 @@ internal fun WifiPmkidAuditCard(context: Context) {
                     progress = { (progress / PMKID_CANDIDATE_LIMIT.toFloat()).coerceIn(0f, 1f) },
                     modifier = Modifier.fillMaxWidth()
                 )
+                val metrics = WifiPmkidAuditMetrics.calculate(progress, elapsedMillis)
                 Text(
                     "Candidates tested: $progress / $PMKID_CANDIDATE_LIMIT",
                     color = Color(0xFF9AAAC0)
+                )
+                Text(
+                    "Elapsed: ${metrics.elapsedMillis / 1000}s  •  Average: ${metrics.candidatesPerSecond} candidates/s",
+                    color = Color(0xFF9AAAC0),
+                    style = MaterialTheme.typography.bodySmall
                 )
             }
 
@@ -277,7 +303,7 @@ internal fun WifiPmkidAuditCard(context: Context) {
                     WifiPmkidAuditStatus.MATCH_FOUND -> {
                         Text("MATCH FOUND", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
                         Text(
-                            if (showRecoveredPassphrase) audit.recoveredPassphrase.orEmpty() else "••••••••••••",
+                            if (showRecoveredPassphrase) audit.recoveredPassphrase.orEmpty() else "â¢â¢â¢â¢â¢â¢â¢â¢â¢â¢â¢â¢",
                             color = MaterialTheme.colorScheme.onSurface,
                             fontWeight = FontWeight.SemiBold
                         )
@@ -295,9 +321,15 @@ internal fun WifiPmkidAuditCard(context: Context) {
                         Text("Audit stopped.", color = MaterialTheme.colorScheme.onSurface)
                     }
                 }
+                val metrics = WifiPmkidAuditMetrics.calculate(audit.testedCandidates, elapsedMillis)
                 Text(
                     "Tested ${audit.testedCandidates} candidates; skipped ${audit.skippedCandidates} invalid-length entries.",
                     color = Color(0xFF9AAAC0)
+                )
+                Text(
+                    "Session time: ${metrics.elapsedMillis / 1000}s  •  Average rate: ${metrics.candidatesPerSecond} candidates/s",
+                    color = Color(0xFF9AAAC0),
+                    style = MaterialTheme.typography.bodySmall
                 )
             }
 
