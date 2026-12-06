@@ -72,4 +72,19 @@ class WifiHardwareCompatibilityTest {
         assertEquals(WifiCapabilityStatus.NOT_VERIFIED, result.monitorModeStatus)
         assertEquals(WifiCapabilityStatus.NOT_DETECTED, result.usbAdapterDriverStatus)
     }
+
+    @Test
+    fun detectsMediaTekFromHardwareFingerprintWhenSocManufacturerIsMissing() {
+        val result = WifiHardwareCompatibility.assess(
+            socManufacturer = "",
+            socModel = "",
+            hardware = "mt6765",
+            board = "",
+            device = "gale",
+            usbHostAvailable = true,
+            connectedUsbDeviceCount = 0
+        )
+
+        assertEquals(WifiChipsetFamily.MEDIATEK, result.chipsetFamily)
+    }
 }
