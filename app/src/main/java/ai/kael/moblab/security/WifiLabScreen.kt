@@ -1,6 +1,10 @@
 package ai.kael.moblab.security
 
 import ai.kael.moblab.model.WifiSnapshot
+import android.content.Context
+import android.content.pm.PackageManager
+import android.hardware.usb.UsbManager
+import android.os.Build
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -30,6 +34,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
@@ -42,6 +47,8 @@ private val WifiLabMuted = Color(0xFF9AAAC0)
 
 @Composable
 fun WifiLabScreen(wifiSnapshot: WifiSnapshot) {
+    val context = LocalContext.current
+    val hardwareAssessment = remember(context) { readWifiHardwareAssessment(context) }
     var passphrase by remember { mutableStateOf("") }
     var showPassphrase by remember { mutableStateOf(false) }
     var auditResult by remember { mutableStateOf<WifiPasswordAuditResult?>(null) }
@@ -102,6 +109,8 @@ fun WifiLabScreen(wifiSnapshot: WifiSnapshot) {
                 )
             }
         }
+
+        WifiHardwareDiagnosticsCard(hardwareAssessment)
 
         Card(
             modifier = Modifier.fillMaxWidth(),
@@ -301,3 +310,53 @@ fun WifiLabScreen(wifiSnapshot: WifiSnapshot) {
         Spacer(Modifier.height(8.dp))
     }
 }
+
+@Composable
+private fun WifiHardwareDiagnosticsCard(assessment: WifiHardwareAssessment) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(22.dp),
+        colors = CardDefaults.cardColors(containerColor = WifiLabCard)
+    ) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("WIRELESS HARDWARE COMPATIBILITY", color = MaterialTheme.colorScheme.primary, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+            Text("Chipset: ${assessment.chipsetLabel}", color = MaterialTheme.colorScheme.onSurface, fontWeight = FontWeight.SemiBold)
+            Text("AmWF built-in path: ${assessment.amwfBuiltInPathNote}", color = WifiLabMuted, fontSize = 12.sp)
+            Text("USB host: ${if (assessment.usbHostStatus == WifiCapabilityStatus.AVAILABLE) "Available" else "Not exposed by Android"}", color = MaterialTheme.colorScheme.onSurface, fontSize = 12.sp)
+            Text("USB devices attached: ${assessment.connectedUsbDeviceCount}", color = MaterialTheme.colorScheme.onSurface, fontSize = 12.sp)
+            Text("USB Wi-Fi driver: ${capabilityLabel(assessment.usbAdapterDriverStatus)}", color = WifiLabMuted, fontSize = 12.sp)
+            Text("Monitor mode / raw capture: ${capabilityLabel(assessment.monitorModeStatus)}", color = WifiLabMuted, fontSize = 12.sp)
+            Text("Root access: Not checked; KAEL has not requested privileged access.", color = WifiLabMuted, fontSize = 11.sp)
+            Text(assessment.nextStep, color = MaterialTheme.colorScheme.onSurface, fontSize = 12.sp)
+        }
+    }
+}
+
+private fun capabilityLabel(status: WifiCapabilityStatus): String = when (status) {
+    WifiCapabilityStatus.AVAILABLE -> "Available"
+    WifiCapabilityStatus.NOT_AVAILABLE -> "Unavailable"
+    WifiCapabilityStatus.NOT_DETECTED -> "No device detected"
+    WifiCapabilityStatus.NOT_COMPATIBLE -> "Not compatible"
+    WifiCapabilityStatus.NOT_VERIFIED -> "Not verified"
+}
+
+private fun readWifiHardwareAssessment(context: Context): WifiHardwareAssessment {
+    val usbManager = context.getSystemService(Context.USB_SERVICE) as? UsbManager
+    val connectedCount = try {
+        usbManager?.deviceList?.size ?: 0
+    } catch (_: SecurityException) {
+        0
+    }
+    val socManufacturer = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) Build.SOC_MANUFACTURER.orEmpty() else ""
+    val socModel = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) Build.SOC_MODEL.orEmpty() else ""
+    return WifiHardwareCompatibility.assess(
+        socManufacturer = socManufacturer,
+        socModel = socModel,
+        hardware = Build.HARDWARE.orEmpty(),
+        board = Build.BOARD.orEmpty(),
+        device = Build.DEVICE.orEmpty(),
+        usbHostAvailable = context.packageManager.hasSystemFeature(PackageManager.FEATURE_USB_HOST),
+        connectedUsbDeviceCount = connectedCount
+    )
+}
+
