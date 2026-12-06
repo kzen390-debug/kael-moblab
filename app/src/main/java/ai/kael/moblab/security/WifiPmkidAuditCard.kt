@@ -129,7 +129,7 @@ internal fun WifiPmkidAuditCard(context: Context) {
             Text(captureName, color = Color(0xFF9AAAC0))
             if (captures.isNotEmpty()) {
                 Text(
-                    "${captures.size} supported PMKID record(s) loaded — select the target below.",
+                    "${captures.size} supported PMKID record(s) loaded — select the target below. Import is limited to the first 500 valid records.",
                     color = Color(0xFF9AAAC0)
                 )
                 LazyColumn(
@@ -207,7 +207,7 @@ internal fun WifiPmkidAuditCard(context: Context) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(
                     onClick = {
-                        val selectedCapture = selectedCapture ?: return@Button
+                        val auditTarget = selectedCapture ?: return@Button
                         val selectedWordlist = wordlistUri ?: return@Button
                         result = null
                         errorMessage = null
@@ -222,7 +222,7 @@ internal fun WifiPmkidAuditCard(context: Context) {
                                         ?: error("Could not open the selected wordlist.")
                                     BufferedReader(InputStreamReader(input, StandardCharsets.UTF_8)).use { reader ->
                                         WifiPmkidAuditor.audit(
-                                            capture = selectedCapture,
+                                            capture = auditTarget,
                                             candidates = reader.lineSequence(),
                                             maxCandidates = PMKID_CANDIDATE_LIMIT,
                                             isCancelled = { currentJob?.isActive == false },
