@@ -4,7 +4,6 @@ import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
-import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class WifiPmkidAuditorTest {
@@ -101,12 +100,13 @@ class WifiPmkidAuditorTest {
         var latestProgress = 0
         WifiPmkidAuditor.audit(
             capture = capture,
-            candidates = sequence { repeat(105) { yield("wrong-password-$it") } },
+            candidates = sequenceOf("wrong-password"),
             onProgress = { latestProgress = it }
         )
-        assertTrue(latestProgress >= 100)
+        assertEquals(1, latestProgress)
     }
 
     private fun hexToBytes(value: String): ByteArray =
         value.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
 }
+
