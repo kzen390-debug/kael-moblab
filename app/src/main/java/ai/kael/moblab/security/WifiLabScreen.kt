@@ -111,10 +111,34 @@ fun WifiLabScreen(wifiSnapshot: WifiSnapshot) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("AUTHORIZED WI-FI AUDIT", color = MaterialTheme.colorScheme.primary, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                 Text(
-                    "Choose a network from the nearby scan and inspect the security information visible to Android.",
+                    "Select a detected access point below, then confirm that you have permission to assess it.",
                     color = MaterialTheme.colorScheme.onSurface,
                     fontWeight = FontWeight.SemiBold
                 )
+                if (wifiSnapshot.nearbyAps.isEmpty()) {
+                    Text("No nearby scan results are available yet. Open Find Signal / Wi-Fi and run Scan Again.", color = WifiLabMuted, fontSize = 12.sp)
+                } else {
+                    Text("DETECTED NETWORKS", color = MaterialTheme.colorScheme.primary, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    wifiSnapshot.nearbyAps.take(12).forEach { ap ->
+                        TextButton(
+                            onClick = {
+                                targetSsid = ap.ssid
+                                observedSecurity = ap.securitySummary
+                                securityAudit = null
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(ap.ssid.ifBlank { "Hidden network" }, color = MaterialTheme.colorScheme.onSurface, fontWeight = FontWeight.SemiBold)
+                                Text(
+                                    "${ap.bandLabel} • Ch ${ap.channelNumber} • ${ap.rssiDbm} dBm • ${ap.securitySummary}",
+                                    color = WifiLabMuted,
+                                    fontSize = 11.sp
+                                )
+                            }
+                        }
+                    }
+                }
                 OutlinedTextField(
                     value = targetSsid,
                     onValueChange = { targetSsid = it; securityAudit = null },
@@ -127,7 +151,7 @@ fun WifiLabScreen(wifiSnapshot: WifiSnapshot) {
                     onValueChange = { observedSecurity = it; securityAudit = null },
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true,
-                    label = { Text("Observed security (e.g. WPA2-Personal)") }
+                    label = { Text("Observed security") }
                 )
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Checkbox(
@@ -154,7 +178,7 @@ fun WifiLabScreen(wifiSnapshot: WifiSnapshot) {
                     Text("Run authorized audit")
                 }
                 Text(
-                    "This is a read-only assessment. It does not guess passwords, connect to the target, capture handshakes, or change router settings.",
+                    "Read-only assessment: no password guessing, network login, handshake capture, deauthentication, or router changes.",
                     color = WifiLabMuted,
                     fontSize = 11.sp
                 )
