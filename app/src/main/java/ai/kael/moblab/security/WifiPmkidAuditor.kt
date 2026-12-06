@@ -199,8 +199,6 @@ object WifiPmkidAuditor {
         }
     }
 
-    private fun ByteArray.toMacAddress(): String =
-        joinToString(":") { byte -> "%02X".format(byte.toInt() and 0xFF) }
 
     private fun result(
         status: WifiPmkidAuditStatus,
@@ -209,3 +207,6 @@ object WifiPmkidAuditor {
         skipped: Int
     ) = WifiPmkidAuditResult(status, passphrase, tested, skipped)
 }
+
+private fun ByteArray.toMacAddress(): String =
+    joinToString(":") { byte -> "%02X".format(byte.toInt() and 0xFF) }
