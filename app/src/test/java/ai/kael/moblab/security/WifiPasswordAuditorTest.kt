@@ -22,7 +22,7 @@ class WifiPasswordAuditorTest {
 
     @Test
     fun longMixedPassphraseReceivesStrongRating() {
-        val result = WifiPasswordAuditor.audit("V7!mQ2#rL9@pT4$x")
+        val result = WifiPasswordAuditor.audit("V7!mQ2#rL9@pT4\$x")
         assertTrue(result.isValidWpaPassphrase)
         assertTrue(result.score >= 75)
         assertEquals("Strong", result.rating)
@@ -44,7 +44,7 @@ class WifiPasswordAuditorTest {
     @Test
     fun repeatedCharactersReduceTheScore() {
         val repeated = WifiPasswordAuditor.audit("aaaaaaaaaaaaaaaa")
-        val varied = WifiPasswordAuditor.audit("V7!mQ2#rL9@pT4$x")
+        val varied = WifiPasswordAuditor.audit("V7!mQ2#rL9@pT4\$x")
         assertTrue(repeated.score < varied.score)
     }
 }
