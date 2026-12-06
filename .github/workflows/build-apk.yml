@@ -2,6 +2,8 @@ name: Build KAEL MobLab APK
 
 on:
   push:
+    branches: [ "main", "feat/wifi-lab-audit" ]
+  pull_request:
     branches: [ "main" ]
   workflow_dispatch:
 
@@ -33,7 +35,7 @@ jobs:
 
       - name: Build Debug APK
         run: |
-          ./gradlew assembleDebug --no-daemon --stacktrace
+          ./gradlew testDebugUnitTest assembleDebug --no-daemon --stacktrace
           cp app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/debug/KAEL-MobLab-v1.0.${{ github.run_number }}.apk
           ls -lh app/build/outputs/apk/debug/
 
@@ -54,6 +56,7 @@ jobs:
             Direct Android APK build from `main`.
             - **Find Better Signal**: Cellular (`LTE`/`5G NR` RSRP, RSRQ, SINR) vs. Wi-Fi (`2.4`/`5`/`6 GHz` RSSI, Link Speed) live comparison, multi-spot survey logger, Signal Map, JSON report export, and 4-Pillar Recommendation Engine.
             - **Device Capability Engine**: Runtime hardware discovery across 13 Android subsystems.
+            - **KAEL WiFiLab**: Offline-only WPA-Personal passphrase strength heuristics and router hardening checklist; no handshake cracking or network login attempts.
             - **Packet Lab & Hotspot Security Monitor**: Local `VpnService` IPv4/DNS/SNI header inspector + connected hotspot client table (`ip neigh`, `/proc/net/arp`) and per-interface RX/TX byte counters (`/proc/net/dev`).
           files: |
             app/build/outputs/apk/debug/KAEL-MobLab-v1.0.${{ github.run_number }}.apk

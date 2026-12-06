@@ -1,0 +1,185 @@
+package ai.kael.moblab.security
+
+import ai.kael.moblab.model.WifiSnapshot
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import java.util.Locale
+
+private val WifiLabCard = Color(0xFF111B2C)
+private val WifiLabMuted = Color(0xFF9AAAC0)
+
+@Composable
+fun WifiLabScreen(wifiSnapshot: WifiSnapshot) {
+    var passphrase by remember { mutableStateOf("") }
+    var showPassphrase by remember { mutableStateOf(false) }
+    var auditResult by remember { mutableStateOf<WifiPasswordAuditResult?>(null) }
+    val routerChecks = remember { mutableStateListOf(false, false, false, false, false) }
+    val checklist = listOf(
+        "WPA3-Personal enabled where supported",
+        "WPS disabled on the router",
+        "Router firmware is up to date",
+        "Router admin password is not the default",
+        "Guest Wi-Fi is isolated from trusted devices"
+    )
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text("KAEL WiFiLab", color = MaterialTheme.colorScheme.onBackground, fontSize = 23.sp, fontWeight = FontWeight.Bold)
+            Text("Local password assessment and router hardening", color = WifiLabMuted, fontSize = 13.sp)
+        }
+
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(22.dp),
+            colors = CardDefaults.cardColors(containerColor = WifiLabCard)
+        ) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("CURRENT WI-FI", color = MaterialTheme.colorScheme.primary, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                Text(
+                    wifiSnapshot.currentSsid.takeIf { wifiSnapshot.isConnected && it.isNotBlank() && it != "<unknown ssid>" } ?: "Network name unavailable",
+                    color = MaterialTheme.colorScheme.onSurface,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    "${wifiSnapshot.bandLabel}  •  ${wifiSnapshot.rssiDbm?.let { "$it dBm" } ?: "RSSI unavailable"}",
+                    color = WifiLabMuted,
+                    fontSize = 12.sp
+                )
+                Text(
+                    wifiSnapshot.securityPosture.ifBlank { "Router security details are not exposed by Android." },
+                    color = WifiLabMuted,
+                    fontSize = 12.sp
+                )
+            }
+        }
+
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(22.dp),
+            colors = CardDefaults.cardColors(containerColor = WifiLabCard)
+        ) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text("WI-FI PASSPHRASE CHECK", color = MaterialTheme.colorScheme.primary, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                Text("Check resistance to common offline guessing patterns", color = MaterialTheme.colorScheme.onSurface, fontWeight = FontWeight.SemiBold)
+                OutlinedTextField(
+                    value = passphrase,
+                    onValueChange = { passphrase = it; auditResult = null },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                    label = { Text("Your Wi-Fi passphrase") },
+                    visualTransformation = if (showPassphrase) VisualTransformation.None else PasswordVisualTransformation(),
+                    trailingIcon = {
+                        TextButton(onClick = { showPassphrase = !showPassphrase }) {
+                            Text(if (showPassphrase) "Hide" else "Show")
+                        }
+                    }
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Button(onClick = { auditResult = WifiPasswordAuditor.audit(passphrase) }, enabled = passphrase.isNotBlank()) {
+                        Text("Analyze locally")
+                    }
+                    TextButton(onClick = { passphrase = ""; auditResult = null; showPassphrase = false }) {
+                        Text("Clear")
+                    }
+                }
+                Text(
+                    "The passphrase stays in this screen's memory only. It is not saved, uploaded, or used to connect to a network.",
+                    color = WifiLabMuted,
+                    fontSize = 11.sp
+                )
+            }
+        }
+
+        auditResult?.let { result ->
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(22.dp),
+                colors = CardDefaults.cardColors(containerColor = WifiLabCard)
+            ) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("ASSESSMENT", color = MaterialTheme.colorScheme.primary, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text(result.rating, color = MaterialTheme.colorScheme.onSurface, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                        Text("${result.score}/100", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
+                    }
+                    LinearProgressIndicator(
+                        progress = { result.score / 100f },
+                        modifier = Modifier.fillMaxWidth(),
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    Text(
+                        "Theoretical entropy ceiling: ${String.format(Locale.US, "%.1f", result.theoreticalEntropyBits)} bits",
+                        color = WifiLabMuted,
+                        fontSize = 12.sp
+                    )
+                    result.findings.forEach { finding ->
+                        Text("•  $finding", color = MaterialTheme.colorScheme.onSurface, fontSize = 13.sp)
+                    }
+                    Text(
+                        "This is a heuristic upper-bound estimate, not a real crack-time prediction. Human-chosen passwords can be much easier to guess than the theoretical number suggests.",
+                        color = WifiLabMuted,
+                        fontSize = 11.sp
+                    )
+                }
+            }
+        }
+
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(22.dp),
+            colors = CardDefaults.cardColors(containerColor = WifiLabCard)
+        ) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("ROUTER HARDENING CHECKLIST", color = MaterialTheme.colorScheme.primary, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                Text("Mark the settings you have verified in your router admin page.", color = WifiLabMuted, fontSize = 12.sp)
+                checklist.forEachIndexed { index, label ->
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                        Checkbox(checked = routerChecks[index], onCheckedChange = { routerChecks[index] = it })
+                        Text(label, color = MaterialTheme.colorScheme.onSurface, fontSize = 13.sp)
+                    }
+                }
+                Text("${routerChecks.count { it }} of ${checklist.size} checks confirmed", color = WifiLabMuted, fontSize = 12.sp)
+            }
+        }
+
+        Spacer(Modifier.height(8.dp))
+    }
+}

@@ -7,6 +7,7 @@ import ai.kael.moblab.security.HotspotAndLanSecurityMonitor
 import ai.kael.moblab.security.KaelVpnPacketService
 import ai.kael.moblab.security.ReceivedFileRecord
 import ai.kael.moblab.security.TransferPhase
+import ai.kael.moblab.security.WifiLabScreen
 import android.Manifest
 import android.app.Activity
 import android.content.Context
@@ -85,6 +86,7 @@ private val TextDim = Color(0xFF94A3B8)
 enum class KaelNavTab(val label: String, val icon: ImageVector) {
     SURVEY("Find Signal", Icons.Outlined.Radar),
     RADIOS("Wi-Fi & SIM", Icons.Outlined.Wifi),
+    WIFI_LAB("WiFi Lab", Icons.Outlined.Lock),
     TRAFFIC("Security", Icons.Outlined.Security),
     HARDWARE("My Phone", Icons.Outlined.PhoneAndroid),
     TOOLS("Tools", Icons.Outlined.Build)
@@ -594,6 +596,8 @@ fun KaelGlassRoot(
                             }
                         }
                     )
+
+                    KaelNavTab.WIFI_LAB -> WifiLabScreen(wifiSnapshot = wifiSnap)
 
                     KaelNavTab.TRAFFIC -> SecurityAndHotspotGlassView(
                         vpnActive = vpnActive,
