@@ -33,3 +33,8 @@ KAEL MobLab is an Android connectivity optimization, wireless diagnostics, and a
 ```
 
 GitHub Actions (`.github/workflows/build-apk.yml`) automatically compiles `app-debug.apk` on every push to `main` and publishes a GitHub Release.
+
+
+## Wi-Fi Hardware Compatibility
+
+WiFiLab reports the detected SoC family, whether the documented AmWF Qualcomm built-in path matches the device family, USB-host availability, connected USB-device count, and whether monitor-mode/raw-capture support remains unverified. USB enumeration is not treated as proof of a compatible Wi-Fi adapter or driver.
