@@ -104,12 +104,12 @@ internal fun WifiPmkidAuditCard(context: Context) {
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Text(
-                "OFFLINE WPA2 PASSWORD AUDIT",
+                "OFFLINE WI-FI PASSWORD GUESSER",
                 color = MaterialTheme.colorScheme.primary,
                 fontWeight = FontWeight.Bold
             )
             Text(
-                "Check an imported WPA2-Personal PMKID record against a local wordlist. This does not connect to or transmit anything to a Wi-Fi network.",
+                "Try a local wordlist against an imported WPA2-Personal PMKID record. Each candidate is verified offline; nothing is sent to a Wi-Fi network.",
                 color = MaterialTheme.colorScheme.onSurface
             )
             Button(
