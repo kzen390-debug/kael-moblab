@@ -55,9 +55,9 @@ jobs:
           body: |
             ### KAEL MobLab v1.0.${{ github.run_number }} (`ai.kael.moblab`)
             Direct Android APK build from `main`.
-            - **Find Better Signal**: Cellular (`LTE`/`5G NR` RSRP, RSRQ, SINR) vs. Wi-Fi (`2.4`/`5`/`6 GHz` RSSI, Link Speed) live comparison, multi-spot survey logger, Signal Map, JSON report export, and 4-Pillar Recommendation Engine.
+            - **Find Better Signal**: Cellular (`LTE`/`5G NR`) vs. Wi-Fi telemetry, nearby Wi-Fi access-point scanner sorted by RSSI with dBm/band/channel/security metadata, multi-spot survey logger, Signal Map and 4-Pillar Recommendation Engine.
             - **Device Capability Engine**: Runtime hardware discovery across 13 Android subsystems.
-            - **KAEL WiFiLab**: Offline-only WPA-Personal passphrase strength heuristics and router hardening checklist; no handshake cracking or network login attempts.
+            - **KAEL WiFiLab**: Authorized offline WPA2 PMKID wordlist auditing from imported Hashcat 22000 `WPA*01` captures, local passphrase-strength heuristics and router hardening checklist. No live password guessing, EAPOL/WPA3 cracking, monitor-mode capture or deauthentication.
             - **Packet Lab & Hotspot Security Monitor**: Local `VpnService` IPv4/DNS/SNI header inspector + connected hotspot client table (`ip neigh`, `/proc/net/arp`) and per-interface RX/TX byte counters (`/proc/net/dev`).
           files: |
             app/build/outputs/apk/debug/KAEL-MobLab-v1.0.${{ github.run_number }}.apk
