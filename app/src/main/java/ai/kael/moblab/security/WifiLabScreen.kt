@@ -110,6 +110,8 @@ fun WifiLabScreen(wifiSnapshot: WifiSnapshot) {
             }
         }
 
+        NearbyWifiScannerCard(context)
+
         WifiHardwareDiagnosticsCard(hardwareAssessment)
 
         WifiPmkidAuditCard(context)
@@ -189,7 +191,7 @@ fun WifiLabScreen(wifiSnapshot: WifiSnapshot) {
                     Text("Run authorized audit")
                 }
                 Text(
-                    "Read-only assessment: no password guessing, network login, handshake capture, deauthentication, or router changes.",
+                    "This posture check is read-only. Offline PMKID wordlist auditing is a separate tool above; no live network login attempts are made.",
                     color = WifiLabMuted,
                     fontSize = 11.sp
                 )
