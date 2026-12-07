@@ -116,6 +116,8 @@ fun WifiLabScreen(wifiSnapshot: WifiSnapshot) {
 
         WifiPmkidAuditCard(context)
 
+        WifiConnectionTestCard(context)
+
         Card(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(22.dp),
