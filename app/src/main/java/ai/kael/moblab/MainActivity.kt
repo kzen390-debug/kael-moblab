@@ -2755,14 +2755,16 @@ fun UpdateAvailableDialog(
             .padding(20.dp),
         contentAlignment = Alignment.Center
     ) {
-        GlassSurface(
-            shape = RoundedCornerShape(24.dp),
-            contentPadding = PaddingValues(20.dp),
+        Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .clickable(enabled = false) {}
         ) {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            GlassSurface(
+                shape = RoundedCornerShape(24.dp),
+                contentPadding = PaddingValues(20.dp)
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -2880,6 +2882,7 @@ fun UpdateAvailableDialog(
                     }
                 }
             }
+        }
         }
     }
 }
