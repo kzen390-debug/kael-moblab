@@ -29,6 +29,40 @@ import kotlin.math.sqrt
 
 class CellularSignalCollector(private val context: Context) {
 
+    /**
+     * Requests a fresh modem cell info update on all active SIM subscriptions (Android 10+).
+     * Non-blocking; updates Android's internal cell cache so the next collectSnapshot() reads live values.
+     */
+    @SuppressLint("MissingPermission")
+    fun requestLiveModemRefresh() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        val hasFineLoc = ContextCompat.checkSelfPermission(
+            context, Manifest.permission.ACCESS_FINE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasFineLoc) return
+
+        val tm = context.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager ?: return
+        val executor = ContextCompat.getMainExecutor(context)
+        val callback = object : TelephonyManager.CellInfoCallback() {
+            override fun onCellInfo(cellInfo: MutableList<CellInfo>) {}
+            override fun onError(errorCode: Int, detail: Throwable?) {}
+        }
+
+        val sm = context.getSystemService(Context.TELEPHONY_SUBSCRIPTION_SERVICE) as? SubscriptionManager
+        val subs = try { sm?.activeSubscriptionInfoList.orEmpty() } catch (_: Exception) { emptyList() }
+        if (subs.isNotEmpty()) {
+            for (sub in subs) {
+                try {
+                    tm.createForSubscriptionId(sub.subscriptionId).requestCellInfoUpdate(executor, callback)
+                } catch (_: Exception) {}
+            }
+        } else {
+            try {
+                tm.requestCellInfoUpdate(executor, callback)
+            } catch (_: Exception) {}
+        }
+    }
+
     @SuppressLint("MissingPermission")
     fun collectSnapshot(): CellularSnapshot {
         val now = System.currentTimeMillis()
@@ -52,156 +86,260 @@ class CellularSignalCollector(private val context: Context) {
                 timestampMs = now
             )
 
-        val operatorName = tm.networkOperatorName?.takeIf { it.isNotBlank() }
+        val fallbackOperator = tm.networkOperatorName?.takeIf { it.isNotBlank() }
             ?: tm.simOperatorName?.takeIf { it.isNotBlank() }
             ?: "Unknown Operator"
 
         if (!hasPhonePerm) {
             return CellularSnapshot(
                 permissionGranted = false,
-                activeOperator = operatorName,
+                activeOperator = fallbackOperator,
                 networkTypeLabel = "PERMISSION_NEEDED",
                 simReadings = emptyList(),
                 primaryRsrpDbm = null,
                 primaryRsrqDb = null,
                 primarySinrDb = null,
-                limitationNote = "Grant READ_PHONE_STATE and ACCESS_FINE_LOCATION to read LTE/5G RSRP, RSRQ, SINR, and serving cell info.",
+                limitationNote = "Grant READ_PHONE_STATE and ACCESS_FINE_LOCATION to read all active SIM networks (LTE/5G RSRP, RSRQ, SINR).",
                 timestampMs = now
             )
         }
 
-        val netTypeLabel = try {
-            networkTypeToLabel(tm.dataNetworkType)
+        val sm = context.getSystemService(Context.TELEPHONY_SUBSCRIPTION_SERVICE) as? SubscriptionManager
+        val activeSubs = try {
+            sm?.activeSubscriptionInfoList?.sortedBy { it.simSlotIndex }.orEmpty()
         } catch (_: Exception) {
-            "UNKNOWN"
+            emptyList()
+        }
+        val defaultDataSubId = try {
+            SubscriptionManager.getDefaultDataSubscriptionId()
+        } catch (_: Exception) {
+            SubscriptionManager.INVALID_SUBSCRIPTION_ID
         }
 
         val readings = mutableListOf<SimSlotReading>()
-        var primaryRsrp: Int? = null
-        var primaryRsrq: Int? = null
-        var primarySinr: Int? = null
 
-        val signalStrength = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) tm.signalStrength else null
-        if (signalStrength != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            for (css in signalStrength.cellSignalStrengths) {
-                when (css) {
-                    is CellSignalStrengthNr -> {
-                        val rsrp = css.ssRsrp.takeIf { it != CellInfo.UNAVAILABLE && it in -150..-30 }
-                        val rsrq = css.ssRsrq.takeIf { it != CellInfo.UNAVAILABLE && it in -40..10 }
-                        val sinr = css.ssSinr.takeIf { it != CellInfo.UNAVAILABLE && it in -30..50 }
-                        if (primaryRsrp == null) primaryRsrp = rsrp
-                        if (primaryRsrq == null) primaryRsrq = rsrq
-                        if (primarySinr == null) primarySinr = sinr
+        if (activeSubs.isNotEmpty()) {
+            for ((idx, sub) in activeSubs.withIndex()) {
+                val subTm = try {
+                    tm.createForSubscriptionId(sub.subscriptionId)
+                } catch (_: Exception) {
+                    tm
+                }
+                val isDataSim = if (defaultDataSubId != SubscriptionManager.INVALID_SUBSCRIPTION_ID) {
+                    sub.subscriptionId == defaultDataSubId
+                } else {
+                    idx == 0
+                }
+                val slotNum = (sub.simSlotIndex + 1).coerceAtLeast(1)
+                val carrier = subTm.networkOperatorName?.takeIf { it.isNotBlank() }
+                    ?: sub.carrierName?.toString()?.takeIf { it.isNotBlank() }
+                    ?: sub.displayName?.toString()?.takeIf { it.isNotBlank() }
+                    ?: subTm.simOperatorName?.takeIf { it.isNotBlank() }
+                    ?: "SIM $slotNum"
+
+                val rawType = try {
+                    val dt = subTm.dataNetworkType
+                    if (dt != TelephonyManager.NETWORK_TYPE_UNKNOWN) dt else subTm.voiceNetworkType
+                } catch (_: Exception) {
+                    TelephonyManager.NETWORK_TYPE_UNKNOWN
+                }
+                var techLabel = networkTypeToLabel(rawType)
+
+                var rsrp: Int? = null
+                var rsrq: Int? = null
+                var rssi: Int? = null
+                var sinr: Int? = null
+                var asu: Int? = null
+                var bars = 0
+                var cellSummary = if (hasFineLoc) "Waiting for cell identity" else "Grant Fine Location for PCI/EARFCN"
+
+                // 1. Read subscription-scoped SignalStrength (works for BOTH active data SIM and standby SIM 2!)
+                val sigStr = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    try { subTm.signalStrength } catch (_: Exception) { null }
+                } else null
+
+                if (sigStr != null) {
+                    bars = sigStr.level.coerceIn(0, 4)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        for (css in sigStr.cellSignalStrengths) {
+                            when (css) {
+                                is CellSignalStrengthNr -> {
+                                    val vRsrp = css.ssRsrp.takeIf { it != CellInfo.UNAVAILABLE && it in -150..-30 }
+                                    val vRsrq = css.ssRsrq.takeIf { it != CellInfo.UNAVAILABLE && it in -40..10 }
+                                    val vSinr = css.ssSinr.takeIf { it != CellInfo.UNAVAILABLE && it in -30..50 }
+                                    if (vRsrp != null && rsrp == null) {
+                                        rsrp = vRsrp
+                                        rsrq = vRsrq
+                                        sinr = vSinr
+                                        asu = css.asuLevel
+                                        bars = css.level.coerceIn(0, 4)
+                                        if (techLabel == "CELLULAR") techLabel = "5G NR"
+                                    }
+                                }
+                                is CellSignalStrengthLte -> {
+                                    val vRsrp = css.rsrp.takeIf { it != CellInfo.UNAVAILABLE && it in -150..-30 }
+                                    val vRsrq = css.rsrq.takeIf { it != CellInfo.UNAVAILABLE && it in -40..10 }
+                                    val vSinr = css.rssnr.takeIf { it != CellInfo.UNAVAILABLE && it in -30..50 }
+                                    val vRssi = css.rssi.takeIf { it != CellInfo.UNAVAILABLE && it in -130..-30 }
+                                    if (vRsrp != null && rsrp == null) {
+                                        rsrp = vRsrp
+                                        rsrq = vRsrq
+                                        sinr = vSinr
+                                        rssi = vRssi
+                                        asu = css.asuLevel
+                                        bars = css.level.coerceIn(0, 4)
+                                        if (techLabel == "CELLULAR") techLabel = "LTE"
+                                    }
+                                }
+                                is CellSignalStrengthWcdma -> {
+                                    val vDbm = css.dbm.takeIf { it != CellInfo.UNAVAILABLE && it in -140..-30 }
+                                    if (vDbm != null && rsrp == null) {
+                                        rsrp = vDbm
+                                        rssi = vDbm
+                                        asu = css.asuLevel
+                                        bars = css.level.coerceIn(0, 4)
+                                        if (techLabel == "CELLULAR") techLabel = "3G WCDMA"
+                                    }
+                                }
+                                is CellSignalStrengthGsm -> {
+                                    val vDbm = css.dbm.takeIf { it != CellInfo.UNAVAILABLE && it in -140..-30 }
+                                    if (vDbm != null && rsrp == null) {
+                                        rsrp = vDbm
+                                        rssi = vDbm
+                                        asu = css.asuLevel
+                                        bars = css.level.coerceIn(0, 4)
+                                        if (techLabel == "CELLULAR") techLabel = "2G GSM"
+                                    }
+                                }
+                                else -> {
+                                    val vDbm = css.dbm.takeIf { it != CellInfo.UNAVAILABLE && it in -150..-30 }
+                                    if (vDbm != null && rsrp == null) {
+                                        rsrp = vDbm
+                                        rssi = vDbm
+                                        asu = css.asuLevel
+                                        bars = css.level.coerceIn(0, 4)
+                                    }
+                                }
+                            }
+                        }
                     }
-                    is CellSignalStrengthLte -> {
-                        val rsrp = css.rsrp.takeIf { it != CellInfo.UNAVAILABLE && it in -150..-30 }
-                        val rsrq = css.rsrq.takeIf { it != CellInfo.UNAVAILABLE && it in -40..10 }
-                        val sinr = css.rssnr.takeIf { it != CellInfo.UNAVAILABLE && it in -30..50 }
-                        if (primaryRsrp == null) primaryRsrp = rsrp
-                        if (primaryRsrq == null) primaryRsrq = rsrq
-                        if (primarySinr == null) primarySinr = sinr
+                }
+
+                // 2. Enrich with subscription-scoped CellInfo when Fine Location is granted
+                if (hasFineLoc) {
+                    val subCells = try { subTm.allCellInfo.orEmpty() } catch (_: Exception) { emptyList() }
+                    val registered = subCells.filter { it.isRegistered }
+                    val matchedCell = registered.firstOrNull { cell ->
+                        val cellOp = when (cell) {
+                            is CellInfoNr -> (cell.cellIdentity as? CellIdentityNr)?.operatorAlphaLong?.toString()
+                            is CellInfoLte -> cell.cellIdentity.operatorAlphaLong?.toString()
+                            is CellInfoWcdma -> cell.cellIdentity.operatorAlphaLong?.toString()
+                            is CellInfoGsm -> cell.cellIdentity.operatorAlphaLong?.toString()
+                            else -> null
+                        }
+                        !cellOp.isNullOrBlank() && (cellOp.contains(carrier, true) || carrier.contains(cellOp, true))
+                    } ?: registered.getOrNull(idx) ?: registered.firstOrNull()
+
+                    when (matchedCell) {
+                        is CellInfoNr -> {
+                            val ss = matchedCell.cellSignalStrength as? CellSignalStrengthNr
+                            val id = matchedCell.cellIdentity as? CellIdentityNr
+                            if (rsrp == null) rsrp = ss?.ssRsrp?.takeIf { it != CellInfo.UNAVAILABLE && it in -150..-30 }
+                            if (rsrq == null) rsrq = ss?.ssRsrq?.takeIf { it != CellInfo.UNAVAILABLE && it in -40..10 }
+                            if (sinr == null) sinr = ss?.ssSinr?.takeIf { it != CellInfo.UNAVAILABLE && it in -30..50 }
+                            if (asu == null) asu = ss?.asuLevel
+                            if (bars == 0) bars = ss?.level ?: 0
+                            techLabel = "5G NR"
+                            cellSummary = "PCI=${id?.pci ?: -1} TAC=${id?.tac ?: -1} NRARFCN=${id?.nrarfcn ?: -1}"
+                        }
+                        is CellInfoLte -> {
+                            val ss = matchedCell.cellSignalStrength
+                            val id = matchedCell.cellIdentity
+                            if (rsrp == null) rsrp = ss.rsrp.takeIf { it != CellInfo.UNAVAILABLE && it in -150..-30 }
+                            if (rsrq == null) rsrq = ss.rsrq.takeIf { it != CellInfo.UNAVAILABLE && it in -40..10 }
+                            if (sinr == null) sinr = ss.rssnr.takeIf { it != CellInfo.UNAVAILABLE && it in -30..50 }
+                            if (rssi == null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                                rssi = ss.rssi.takeIf { it != CellInfo.UNAVAILABLE && it in -130..-30 }
+                            }
+                            if (asu == null) asu = ss.asuLevel
+                            if (bars == 0) bars = ss.level
+                            techLabel = "LTE"
+                            cellSummary = "PCI=${id.pci} TAC=${id.tac} EARFCN=${id.earfcn}"
+                        }
+                        is CellInfoWcdma -> {
+                            val ss = matchedCell.cellSignalStrength
+                            val id = matchedCell.cellIdentity
+                            if (rsrp == null) rsrp = ss.dbm.takeIf { it != CellInfo.UNAVAILABLE && it in -140..-30 }
+                            if (rssi == null) rssi = rsrp
+                            if (asu == null) asu = ss.asuLevel
+                            if (bars == 0) bars = ss.level
+                            techLabel = "3G WCDMA"
+                            cellSummary = "PSC=${id.psc} LAC=${id.lac}"
+                        }
+                        is CellInfoGsm -> {
+                            val ss = matchedCell.cellSignalStrength
+                            val id = matchedCell.cellIdentity
+                            if (rsrp == null) rsrp = ss.dbm.takeIf { it != CellInfo.UNAVAILABLE && it in -140..-30 }
+                            if (rssi == null) rssi = rsrp
+                            if (asu == null) asu = ss.asuLevel
+                            if (bars == 0) bars = ss.level
+                            techLabel = "2G GSM"
+                            cellSummary = "CID=${id.cid} LAC=${id.lac}"
+                        }
+                    }
+                }
+
+                readings.add(
+                    SimSlotReading(
+                        slotIndex = slotNum,
+                        carrierName = carrier,
+                        networkTech = techLabel,
+                        rsrpDbm = rsrp,
+                        rsrqDb = rsrq,
+                        rssiDbm = rssi,
+                        sinrDb = sinr,
+                        asuLevel = asu,
+                        signalBars = bars,
+                        cellIdentitySummary = cellSummary,
+                        isActiveDataSim = isDataSim,
+                        timestampMs = now
+                    )
+                )
+            }
+        } else {
+            // Fallback when SubscriptionManager returns empty (single-SIM or restricted OEM)
+            val netTypeLabel = try { networkTypeToLabel(tm.dataNetworkType) } catch (_: Exception) { "CELLULAR" }
+            val sigStr = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) tm.signalStrength else null
+            var pRsrp: Int? = null
+            var pRsrq: Int? = null
+            var pSinr: Int? = null
+            if (sigStr != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                for (css in sigStr.cellSignalStrengths) {
+                    when (css) {
+                        is CellSignalStrengthNr -> {
+                            if (pRsrp == null) pRsrp = css.ssRsrp.takeIf { it != CellInfo.UNAVAILABLE && it in -150..-30 }
+                            if (pRsrq == null) pRsrq = css.ssRsrq.takeIf { it != CellInfo.UNAVAILABLE && it in -40..10 }
+                            if (pSinr == null) pSinr = css.ssSinr.takeIf { it != CellInfo.UNAVAILABLE && it in -30..50 }
+                        }
+                        is CellSignalStrengthLte -> {
+                            if (pRsrp == null) pRsrp = css.rsrp.takeIf { it != CellInfo.UNAVAILABLE && it in -150..-30 }
+                            if (pRsrq == null) pRsrq = css.rsrq.takeIf { it != CellInfo.UNAVAILABLE && it in -40..10 }
+                            if (pSinr == null) pSinr = css.rssnr.takeIf { it != CellInfo.UNAVAILABLE && it in -30..50 }
+                        }
                     }
                 }
             }
-        }
-
-        val cellInfos = if (hasFineLoc) {
-            try { tm.allCellInfo ?: emptyList() } catch (_: Exception) { emptyList() }
-        } else {
-            emptyList()
-        }
-
-        val registeredCells = cellInfos.filter { it.isRegistered }
-        if (registeredCells.isNotEmpty()) {
-            registeredCells.forEachIndexed { idx, cell ->
-                when (cell) {
-                    is CellInfoNr -> {
-                        val ss = cell.cellSignalStrength as? CellSignalStrengthNr
-                        val id = cell.cellIdentity as? CellIdentityNr
-                        val rsrp = ss?.ssRsrp?.takeIf { it != CellInfo.UNAVAILABLE && it in -150..-30 } ?: primaryRsrp
-                        val rsrq = ss?.ssRsrq?.takeIf { it != CellInfo.UNAVAILABLE && it in -40..10 } ?: primaryRsrq
-                        val sinr = ss?.ssSinr?.takeIf { it != CellInfo.UNAVAILABLE && it in -30..50 } ?: primarySinr
-                        if (primaryRsrp == null) primaryRsrp = rsrp
-                        readings.add(
-                            SimSlotReading(
-                                slotIndex = idx + 1,
-                                carrierName = id?.operatorAlphaLong?.toString()?.takeIf { it.isNotBlank() } ?: operatorName,
-                                networkTech = "5G NR",
-                                rsrpDbm = rsrp,
-                                rsrqDb = rsrq,
-                                rssiDbm = null,
-                                sinrDb = sinr,
-                                asuLevel = ss?.asuLevel,
-                                signalBars = ss?.level ?: 0,
-                                cellIdentitySummary = "PCI=${id?.pci ?: -1} TAC=${id?.tac ?: -1} NRARFCN=${id?.nrarfcn ?: -1}",
-                                isActiveDataSim = idx == 0,
-                                timestampMs = now
-                            )
-                        )
-                    }
-                    is CellInfoLte -> {
-                        val ss = cell.cellSignalStrength
-                        val id = cell.cellIdentity
-                        val rsrp = ss.rsrp.takeIf { it != CellInfo.UNAVAILABLE && it in -150..-30 } ?: primaryRsrp
-                        val rsrq = ss.rsrq.takeIf { it != CellInfo.UNAVAILABLE && it in -40..10 } ?: primaryRsrq
-                        val rssi = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                            ss.rssi.takeIf { it != CellInfo.UNAVAILABLE && it in -130..-30 }
-                        } else null
-                        val sinr = ss.rssnr.takeIf { it != CellInfo.UNAVAILABLE && it in -30..50 } ?: primarySinr
-                        if (primaryRsrp == null) primaryRsrp = rsrp
-                        if (primaryRsrq == null) primaryRsrq = rsrq
-                        if (primarySinr == null) primarySinr = sinr
-                        readings.add(
-                            SimSlotReading(
-                                slotIndex = idx + 1,
-                                carrierName = id.operatorAlphaLong?.toString()?.takeIf { it.isNotBlank() } ?: operatorName,
-                                networkTech = "LTE",
-                                rsrpDbm = rsrp,
-                                rsrqDb = rsrq,
-                                rssiDbm = rssi,
-                                sinrDb = sinr,
-                                asuLevel = ss.asuLevel,
-                                signalBars = ss.level,
-                                cellIdentitySummary = "PCI=${id.pci} TAC=${id.tac} EARFCN=${id.earfcn}",
-                                isActiveDataSim = idx == 0,
-                                timestampMs = now
-                            )
-                        )
-                    }
-                    else -> {
-                        val ss = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) cell.cellSignalStrength else null
-                        readings.add(
-                            SimSlotReading(
-                                slotIndex = idx + 1,
-                                carrierName = operatorName,
-                                networkTech = netTypeLabel,
-                                rsrpDbm = ss?.dbm?.takeIf { it in -150..-30 },
-                                rsrqDb = null,
-                                rssiDbm = ss?.dbm?.takeIf { it in -150..-30 },
-                                sinrDb = null,
-                                asuLevel = ss?.asuLevel,
-                                signalBars = ss?.level ?: 0,
-                                cellIdentitySummary = cell.javaClass.simpleName,
-                                isActiveDataSim = idx == 0,
-                                timestampMs = now
-                            )
-                        )
-                    }
-                }
-            }
-        } else {
-            val level = signalStrength?.level ?: 0
             readings.add(
                 SimSlotReading(
                     slotIndex = 1,
-                    carrierName = operatorName,
+                    carrierName = fallbackOperator,
                     networkTech = netTypeLabel,
-                    rsrpDbm = primaryRsrp,
-                    rsrqDb = primaryRsrq,
+                    rsrpDbm = pRsrp,
+                    rsrqDb = pRsrq,
                     rssiDbm = null,
-                    sinrDb = primarySinr,
+                    sinrDb = pSinr,
                     asuLevel = null,
-                    signalBars = level,
+                    signalBars = sigStr?.level ?: 0,
                     cellIdentitySummary = if (hasFineLoc) "Cell identity not exposed by modem" else "Grant Fine Location for PCI/EARFCN",
                     isActiveDataSim = true,
                     timestampMs = now
@@ -209,15 +347,18 @@ class CellularSignalCollector(private val context: Context) {
             )
         }
 
+        val activeDataReading = readings.firstOrNull { it.isActiveDataSim } ?: readings.firstOrNull()
+        val combinedOperators = readings.map { "SIM ${it.slotIndex}: ${it.carrierName}" }.distinct().joinToString(" • ")
+
         return CellularSnapshot(
             permissionGranted = true,
-            activeOperator = operatorName,
-            networkTypeLabel = netTypeLabel,
+            activeOperator = activeDataReading?.carrierName ?: fallbackOperator,
+            networkTypeLabel = activeDataReading?.networkTech ?: "CELLULAR",
             simReadings = readings,
-            primaryRsrpDbm = primaryRsrp,
-            primaryRsrqDb = primaryRsrq,
-            primarySinrDb = primarySinr,
-            limitationNote = "Android exposes modem measurements via TelephonyManager. Unrooted APKs cannot alter RF TX power or force cell tower handovers.",
+            primaryRsrpDbm = activeDataReading?.rsrpDbm,
+            primaryRsrqDb = activeDataReading?.rsrqDb,
+            primarySinrDb = activeDataReading?.sinrDb,
+            limitationNote = "Detected ${readings.size} active SIM(s) ($combinedOperators). Android exposes modem telemetry via SubscriptionManager & TelephonyManager.",
             timestampMs = now
         )
     }

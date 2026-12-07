@@ -7,6 +7,9 @@ import ai.kael.moblab.security.HotspotAndLanSecurityMonitor
 import ai.kael.moblab.security.KaelVpnPacketService
 import ai.kael.moblab.update.KaelAppUpdater
 import ai.kael.moblab.update.UpdateInfo
+import ai.kael.moblab.ui.MultiSimNetworksCard
+import ai.kael.moblab.ui.NetworkBoosterCard
+import ai.kael.moblab.ui.SignalOscilloscopeCard
 import ai.kael.moblab.security.ReceivedFileRecord
 import ai.kael.moblab.security.TransferPhase
 import ai.kael.moblab.security.WifiLabScreen
@@ -88,11 +91,11 @@ private val TextSoft = Color(0xFFCBD5E1)
 private val TextDim = Color(0xFF94A3B8)
 
 enum class KaelNavTab(val label: String, val icon: ImageVector) {
-    SURVEY("Find Signal", Icons.Outlined.Radar),
-    RADIOS("Wi-Fi & SIM", Icons.Outlined.Wifi),
+    SURVEY("Signal", Icons.Outlined.Radar),
+    RADIOS("Radios", Icons.Outlined.Wifi),
     WIFI_LAB("WiFi Lab", Icons.Outlined.Lock),
     TRAFFIC("Security", Icons.Outlined.Security),
-    HARDWARE("My Phone", Icons.Outlined.PhoneAndroid),
+    HARDWARE("Phone", Icons.Outlined.PhoneAndroid),
     TOOLS("Tools", Icons.Outlined.Build)
 }
 
@@ -211,6 +214,16 @@ fun KaelGlassRoot(
     var updateStatusMessage by remember { mutableStateOf<String?>(null) }
     var showUpdateDialog by remember { mutableStateOf(false) }
 
+    // Continuous Signal Oscilloscope & Network Booster state
+    val boosterEngine = remember { NetworkBoosterEngine() }
+    var oscilloscopeRunning by remember { mutableStateOf(true) }
+    var oscilloscopeIntervalMs by remember { mutableStateOf(1000L) }
+    var sim1History by remember { mutableStateOf<List<Int>>(emptyList()) }
+    var sim2History by remember { mutableStateOf<List<Int>>(emptyList()) }
+    var wifiHistory by remember { mutableStateOf<List<Int>>(emptyList()) }
+    var boostReport by remember { mutableStateOf<NetworkBoostReport?>(null) }
+    var isBoostingNetwork by remember { mutableStateOf(false) }
+
     val filePickerLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.GetContent()
     ) { uri: Uri? ->
@@ -293,6 +306,34 @@ fun KaelGlassRoot(
         isScanningWifiDevices = false
         ifaceStats = hotspotMonitor.readInterfaceTrafficStats()
         recommendation = intelligenceEngine.generateRecommendation(cellSnap, wifiSnap, netPerf, surveyPoints)
+    }
+
+    LaunchedEffect(oscilloscopeRunning, oscilloscopeIntervalMs) {
+        if (!oscilloscopeRunning) return@LaunchedEffect
+        var tick = 0
+        while (true) {
+            if (tick % 3 == 0) {
+                cellularCollector.requestLiveModemRefresh()
+            }
+            val liveCell = cellularCollector.collectSnapshot()
+            val liveWifi = wifiCollector.collectSnapshot(false)
+            cellSnap = liveCell
+            wifiSnap = liveWifi
+
+            liveCell.simReadings.getOrNull(0)?.rsrpDbm?.let { v ->
+                sim1History = (sim1History + v).takeLast(60)
+            }
+            liveCell.simReadings.getOrNull(1)?.rsrpDbm?.let { v ->
+                sim2History = (sim2History + v).takeLast(60)
+            }
+            if (liveWifi.isConnected) {
+                liveWifi.rssiDbm?.let { v ->
+                    wifiHistory = (wifiHistory + v).takeLast(60)
+                }
+            }
+            tick++
+            delay(oscilloscopeIntervalMs)
+        }
     }
 
     LaunchedEffect(Unit) {
@@ -535,6 +576,56 @@ fun KaelGlassRoot(
             ) { targetTab ->
                 when (targetTab) {
                     KaelNavTab.SURVEY -> FindBetterSignalGlassView(
+                        sim1History = sim1History,
+                        sim2History = sim2History,
+                        wifiHistory = wifiHistory,
+                        oscilloscopeRunning = oscilloscopeRunning,
+                        oscilloscopeIntervalMs = oscilloscopeIntervalMs,
+                        onToggleOscilloscope = { oscilloscopeRunning = !oscilloscopeRunning },
+                        onSelectOscilloscopeInterval = { oscilloscopeIntervalMs = it },
+                        onClearOscilloscope = {
+                            sim1History = emptyList()
+                            sim2History = emptyList()
+                            wifiHistory = emptyList()
+                        },
+                        boostReport = boostReport,
+                        isBoostingNetwork = isBoostingNetwork,
+                        onRunNetworkBoost = {
+                            if (!isBoostingNetwork) {
+                                scope.launch {
+                                    isBoostingNetwork = true
+                                    val (rep, newCell, newWifi) = boosterEngine.runOptimizeAndBoost(
+                                        cellularCollector = cellularCollector,
+                                        wifiCollector = wifiCollector,
+                                        networkEngine = networkEngine
+                                    )
+                                    boostReport = rep
+                                    cellSnap = newCell
+                                    wifiSnap = newWifi
+                                    recommendation = intelligenceEngine.generateRecommendation(newCell, newWifi, netPerf, surveyPoints)
+                                    isBoostingNetwork = false
+                                }
+                            }
+                        },
+                        onOpenDnsSettings = {
+                            try {
+                                context.startActivity(Intent(Settings.ACTION_WIRELESS_SETTINGS))
+                            } catch (_: Exception) {
+                                try { context.startActivity(Intent(Settings.ACTION_SETTINGS)) } catch (_: Exception) {}
+                            }
+                        },
+                        onOpenSimSettings = {
+                            try {
+                                context.startActivity(Intent(Settings.ACTION_NETWORK_OPERATOR_SETTINGS))
+                            } catch (_: Exception) {
+                                try { context.startActivity(Intent(Settings.ACTION_WIRELESS_SETTINGS)) } catch (_: Exception) {}
+                            }
+                        },
+                        onOpenWifiSettings = {
+                            try {
+                                context.startActivity(Intent(Settings.ACTION_WIFI_SETTINGS))
+                            } catch (_: Exception) {}
+                        },
                         cellSnap = cellSnap,
                         wifiSnap = wifiSnap,
                         bleDevices = bleDevices,
@@ -932,6 +1023,20 @@ fun ReceiverDoneDialog(
 
 @Composable
 fun FindBetterSignalGlassView(
+    sim1History: List<Int>,
+    sim2History: List<Int>,
+    wifiHistory: List<Int>,
+    oscilloscopeRunning: Boolean,
+    oscilloscopeIntervalMs: Long,
+    onToggleOscilloscope: () -> Unit,
+    onSelectOscilloscopeInterval: (Long) -> Unit,
+    onClearOscilloscope: () -> Unit,
+    boostReport: NetworkBoostReport?,
+    isBoostingNetwork: Boolean,
+    onRunNetworkBoost: () -> Unit,
+    onOpenDnsSettings: () -> Unit,
+    onOpenSimSettings: () -> Unit,
+    onOpenWifiSettings: () -> Unit,
     cellSnap: CellularSnapshot,
     wifiSnap: WifiSnapshot,
     bleDevices: List<BleDeviceItem>,
@@ -962,6 +1067,42 @@ fun FindBetterSignalGlassView(
         verticalArrangement = Arrangement.spacedBy(14.dp),
         contentPadding = PaddingValues(bottom = 16.dp)
     ) {
+        // 0A. Continuous Live Signal Oscilloscope
+        item {
+            SignalOscilloscopeCard(
+                cellSnap = cellSnap,
+                wifiSnap = wifiSnap,
+                sim1History = sim1History,
+                sim2History = sim2History,
+                wifiHistory = wifiHistory,
+                isRunning = oscilloscopeRunning,
+                intervalMs = oscilloscopeIntervalMs,
+                onToggleRunning = onToggleOscilloscope,
+                onSelectInterval = onSelectOscilloscopeInterval,
+                onClearTrace = onClearOscilloscope
+            )
+        }
+
+        // 0B. All Detected SIM Networks (Dual-SIM / Multi-SIM)
+        item {
+            MultiSimNetworksCard(
+                simReadings = cellSnap.simReadings,
+                onOpenSimSettings = onOpenSimSettings
+            )
+        }
+
+        // 0C. Network Booster & DNS Optimizer
+        item {
+            NetworkBoosterCard(
+                report = boostReport,
+                isBoosting = isBoostingNetwork,
+                onRunBoost = onRunNetworkBoost,
+                onOpenDnsSettings = onOpenDnsSettings,
+                onOpenSimSettings = onOpenSimSettings,
+                onOpenWifiSettings = onOpenWifiSettings
+            )
+        }
+
         item {
             GlassCard(
                 title = "Best Connection Right Now",
