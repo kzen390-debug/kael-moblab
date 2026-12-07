@@ -56,7 +56,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
 import java.io.File
 import java.io.FileOutputStream
@@ -204,7 +206,9 @@ fun KaelGlassRoot(
     ) { uri: Uri? ->
         if (uri != null) {
             scope.launch {
-                val staged = copyUriToStagingFile(context, uri)
+                val staged = withContext(Dispatchers.IO) {
+                    copyUriToStagingFile(context, uri)
+                }
                 if (staged != null) {
                     fileServerActive = true
                     hotspotMonitor.sendFileToWifiDevice(

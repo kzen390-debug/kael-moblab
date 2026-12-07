@@ -6,9 +6,13 @@ import ai.kael.moblab.model.PacketFlowRecord
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.content.ContentValues
 import android.content.Context
 import android.media.MediaScannerConnection
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
+import android.provider.MediaStore
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Environment
@@ -272,6 +276,18 @@ class HotspotAndLanSecurityMonitor(private val context: Context? = null) {
         )
     }
 
+    private fun isHotspotInterfaceName(name: String): Boolean {
+        val n = name.lowercase()
+        return n.startsWith("ap") ||
+            n.startsWith("softap") ||
+            n.startsWith("swlan") ||
+            n == "wlan1" ||
+            n == "wlan2" ||
+            n.startsWith("rndis") ||
+            n.startsWith("usb") ||
+            n.startsWith("bt-pan")
+    }
+
     fun findActiveIPv4Subnets(): List<Pair<String, String>> {
         val result = mutableListOf<Pair<String, String>>()
         try {
@@ -279,18 +295,30 @@ class HotspotAndLanSecurityMonitor(private val context: Context? = null) {
             for (nif in interfaces) {
                 if (!nif.isUp || nif.isLoopback) continue
                 val name = nif.name ?: continue
-                if (!name.startsWith("wlan") && !name.startsWith("ap") && !name.startsWith("softap") && !name.startsWith("rndis") && !name.startsWith("eth")) continue
+                val lower = name.lowercase()
+                val isLanOrHotspot = lower.startsWith("wlan") ||
+                    lower.startsWith("swlan") ||
+                    lower.startsWith("ap") ||
+                    lower.startsWith("softap") ||
+                    lower.startsWith("rndis") ||
+                    lower.startsWith("usb") ||
+                    lower.startsWith("eth") ||
+                    lower.startsWith("bt-pan")
+                if (!isLanOrHotspot) continue
                 for (addr in Collections.list(nif.inetAddresses)) {
-                    if (addr is Inet4Address) {
+                    if (addr is Inet4Address && !addr.isLoopbackAddress) {
                         val ip = addr.hostAddress ?: continue
-                        if (ip.startsWith("192.168.") || ip.startsWith("10.") || ip.startsWith("172.")) {
+                        val isPrivate = ip.startsWith("192.168.") ||
+                            ip.startsWith("10.") ||
+                            (ip.startsWith("172.") && (ip.split(".").getOrNull(1)?.toIntOrNull() in 16..31))
+                        if (isPrivate) {
                             result.add(name to ip)
                         }
                     }
                 }
             }
         } catch (_: Exception) {}
-        return result
+        return result.sortedByDescending { isHotspotInterfaceName(it.first) }
     }
 
     fun getPrimaryLanIp(): String {
@@ -298,12 +326,74 @@ class HotspotAndLanSecurityMonitor(private val context: Context? = null) {
         return subnets.firstOrNull()?.second ?: "127.0.0.1"
     }
 
+    fun getLanIpForTarget(targetIp: String): String {
+        val subnets = findActiveIPv4Subnets()
+        val targetParts = targetIp.split(".")
+        if (targetParts.size == 4) {
+            val targetPrefix = "${targetParts[0]}.${targetParts[1]}.${targetParts[2]}."
+            subnets.firstOrNull { it.second.startsWith(targetPrefix) }?.let { return it.second }
+        }
+        return subnets.firstOrNull()?.second ?: "127.0.0.1"
+    }
+
+    /**
+     * Opens a TCP socket to a peer on the local Hotspot or Wi-Fi subnet,
+     * binding to the matching local interface IP (or active Wi-Fi Network) so Android's
+     * dual-network routing (Mobile Data + Hotspot/Wi-Fi) does not misroute local traffic.
+     */
+    private fun openPeerSocket(targetIp: String, port: Int, connectTimeoutMs: Int = 4500): Socket {
+        val localIp = getLanIpForTarget(targetIp)
+        val sameSubnet = targetIp.substringBeforeLast(".") == localIp.substringBeforeLast(".") && localIp != "127.0.0.1"
+        var lastError: Exception? = null
+
+        // 1. Bind directly to the matching local Hotspot / Wi-Fi interface IP
+        if (sameSubnet) {
+            try {
+                val sock = Socket()
+                sock.bind(InetSocketAddress(localIp, 0))
+                sock.connect(InetSocketAddress(targetIp, port), connectTimeoutMs)
+                return sock
+            } catch (e: Exception) {
+                lastError = e
+            }
+        }
+
+        // 2. Try binding via Android ConnectivityManager's active Wi-Fi Network (helps when Wi-Fi has no internet)
+        try {
+            val cm = context?.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            if (cm != null) {
+                val wifiNet = cm.allNetworks.firstOrNull { net ->
+                    val caps = cm.getNetworkCapabilities(net)
+                    caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                }
+                if (wifiNet != null) {
+                    val sock = wifiNet.socketFactory.createSocket()
+                    sock.connect(InetSocketAddress(targetIp, port), connectTimeoutMs)
+                    return sock
+                }
+            }
+        } catch (e: Exception) {
+            lastError = e
+        }
+
+        // 3. Fallback to default unbound socket
+        try {
+            val sock = Socket()
+            sock.connect(InetSocketAddress(targetIp, port), connectTimeoutMs)
+            return sock
+        } catch (e: Exception) {
+            throw lastError ?: e
+        }
+    }
+
     /**
      * Resilient LAN File Receiver on Port 8080 (`reuseAddress = true`) so this phone can
-     * receive files directly without opening any link whenever KAEL MobLab is open.
+     * receive files directly over Hotspot or Wi-Fi whenever KAEL MobLab is open.
      */
     fun startLanFileServer(scope: CoroutineScope, port: Int = 8080) {
-        if (isFileServerRunning.getAndSet(true)) return
+        if (isFileServerRunning.get() && fileServerSocket?.isClosed == false) return
+        isFileServerRunning.set(true)
+        fileServerJob?.cancel()
         fileServerJob = scope.launch(Dispatchers.IO) {
             try {
                 val server = ServerSocket().apply {
@@ -334,8 +424,8 @@ class HotspotAndLanSecurityMonitor(private val context: Context? = null) {
     }
 
     /**
-     * Pushes a file directly over a raw TCP Socket (`targetIp:8080`) with zero link required
-     * whenever the receiver device has KAEL MobLab open.
+     * Pushes a file directly over a raw TCP Socket (`targetIp:8080`) bound to the matching
+     * Hotspot or Wi-Fi interface, with a Browser Web-Drop fallback URL on the matching subnet.
      */
     suspend fun sendFileToWifiDevice(
         scope: CoroutineScope,
@@ -349,11 +439,9 @@ class HotspotAndLanSecurityMonitor(private val context: Context? = null) {
         if (originalUri != null) stagedFileUri = originalUri
         targetDeviceIp = targetIp
 
-        if (!isFileServerRunning.get()) {
-            startLanFileServer(scope, 8080)
-        }
+        startLanFileServer(scope, 8080)
 
-        val myIp = getPrimaryLanIp()
+        val myIp = getLanIpForTarget(targetIp)
         val dropUrl = "http://$myIp:8080"
         val totalBytes = file.length().coerceAtLeast(1L)
         val peerLabel = targetIp.ifBlank { "Wi-Fi Device" }
@@ -366,19 +454,19 @@ class HotspotAndLanSecurityMonitor(private val context: Context? = null) {
             totalBytes = totalBytes,
             speedMbps = 0.0,
             progressPercent = 2,
-            verificationMessage = "Pushing '$displayName' directly to $peerLabel:8080...",
+            verificationMessage = "Connecting to $peerLabel:8080 via $myIp...",
             dropUrl = dropUrl,
             timestampMs = System.currentTimeMillis()
         )
 
         var directPushSucceeded = false
+        var failureReason: String? = null
         if (targetIp.isNotBlank() && targetIp != myIp) {
-            // Raw TCP Socket push bypasses any Android HttpURLConnection cleartext restrictions
             try {
-                Socket().use { sock ->
-                    sock.connect(InetSocketAddress(targetIp, 8080), 3500)
-                    sock.soTimeout = 25000
-                    val out = BufferedOutputStream(sock.getOutputStream())
+                openPeerSocket(targetIp, 8080, 4500).use { sock ->
+                    sock.soTimeout = 120_000
+                    sock.tcpNoDelay = true
+                    val out = BufferedOutputStream(sock.getOutputStream(), 65536)
                     val inp = BufferedInputStream(sock.getInputStream())
 
                     val encodedName = URLEncoder.encode(displayName, "UTF-8")
@@ -394,23 +482,28 @@ class HotspotAndLanSecurityMonitor(private val context: Context? = null) {
 
                     val startNs = System.nanoTime()
                     var sentBytes = 0L
-                    val buf = ByteArray(16384)
+                    var lastUiUpdateMs = 0L
+                    val buf = ByteArray(65536)
                     file.inputStream().use { fis ->
                         while (true) {
                             val n = fis.read(buf)
                             if (n <= 0) break
                             out.write(buf, 0, n)
                             sentBytes += n
-                            val pct = ((sentBytes * 100L) / totalBytes).toInt().coerceIn(1, 99)
-                            val elapsedSec = ((System.nanoTime() - startNs) / 1_000_000_000.0).coerceAtLeast(0.05)
-                            val mbps = ((sentBytes * 8.0) / 1_000_000.0) / elapsedSec
-                            _transferProgress.value = _transferProgress.value.copy(
-                                phase = TransferPhase.TRANSMITTING_P2P,
-                                bytesTransferred = sentBytes,
-                                progressPercent = pct,
-                                speedMbps = mbps,
-                                verificationMessage = "Direct push to $targetIp in progress ($pct%)..."
-                            )
+                            val nowMs = System.currentTimeMillis()
+                            if (nowMs - lastUiUpdateMs >= 120L || sentBytes >= totalBytes) {
+                                lastUiUpdateMs = nowMs
+                                val pct = ((sentBytes * 100L) / totalBytes).toInt().coerceIn(1, 99)
+                                val elapsedSec = ((System.nanoTime() - startNs) / 1_000_000_000.0).coerceAtLeast(0.05)
+                                val mbps = ((sentBytes * 8.0) / 1_000_000.0) / elapsedSec
+                                _transferProgress.value = _transferProgress.value.copy(
+                                    phase = TransferPhase.TRANSMITTING_P2P,
+                                    bytesTransferred = sentBytes,
+                                    progressPercent = pct,
+                                    speedMbps = mbps,
+                                    verificationMessage = "Direct push to $targetIp in progress ($pct%)..."
+                                )
+                            }
                         }
                     }
                     out.flush()
@@ -428,16 +521,27 @@ class HotspotAndLanSecurityMonitor(private val context: Context? = null) {
                             totalBytes = totalBytes,
                             speedMbps = mbps,
                             progressPercent = 100,
-                            verificationMessage = "DONE SENDING (100% VERIFIED): Delivered directly to $targetIp! A 'Done Receiving' popup is now displayed on $targetIp.",
+                            verificationMessage = "DONE SENDING (100% VERIFIED): Delivered directly to $targetIp! Saved to Downloads/KAEL_MobLab on $targetIp.",
                             dropUrl = dropUrl,
                             timestampMs = System.currentTimeMillis()
                         )
+                    } else {
+                        failureReason = "Receiver replied: ${statusLine.ifBlank { "no HTTP response" }}"
                     }
                 }
-            } catch (_: Exception) {}
+            } catch (e: ConnectException) {
+                failureReason = "Port 8080 closed on $targetIp (open KAEL MobLab on $targetIp, or open $dropUrl in its browser)."
+            } catch (e: SocketTimeoutException) {
+                failureReason = "Timed out reaching $targetIp (check Hotspot/Wi-Fi AP isolation or open $dropUrl in its browser)."
+            } catch (e: Exception) {
+                failureReason = e.message ?: e.javaClass.simpleName
+            }
+        } else if (targetIp == myIp) {
+            failureReason = "Target IP matches this phone ($myIp). Pick another device or open $dropUrl on the receiving device."
         }
 
         if (!directPushSucceeded) {
+            val detail = failureReason ?: "Open KAEL MobLab on $peerLabel and tap 'Retry Direct Push', or open $dropUrl in its browser."
             _transferProgress.value = FileTransferProgressState(
                 phase = TransferPhase.HOSTED_WAITING_FOR_PEER,
                 fileName = displayName,
@@ -446,7 +550,7 @@ class HotspotAndLanSecurityMonitor(private val context: Context? = null) {
                 totalBytes = totalBytes,
                 speedMbps = 0.0,
                 progressPercent = 0,
-                verificationMessage = "KAEL MobLab is not open on $peerLabel yet. To send WITHOUT opening any link: open KAEL MobLab on $peerLabel and tap 'Retry Direct Push' below, OR tap 'Quick Share / Bluetooth' to beam directly.",
+                verificationMessage = "Ready for download at $dropUrl • $detail",
                 dropUrl = dropUrl,
                 timestampMs = System.currentTimeMillis()
             )
@@ -473,10 +577,10 @@ class HotspotAndLanSecurityMonitor(private val context: Context? = null) {
 
     private fun handleFileServerClient(socket: Socket) {
         socket.use { client ->
-            client.soTimeout = 30000
+            client.soTimeout = 120_000
             val remoteIp = client.inetAddress?.hostAddress ?: "Wi-Fi-Device"
-            val input = BufferedInputStream(client.getInputStream())
-            val output = BufferedOutputStream(client.getOutputStream())
+            val input = BufferedInputStream(client.getInputStream(), 65536)
+            val output = BufferedOutputStream(client.getOutputStream(), 65536)
 
             val requestLine = readAsciiLine(input) ?: return
             val parts = requestLine.split(" ")
@@ -484,25 +588,35 @@ class HotspotAndLanSecurityMonitor(private val context: Context? = null) {
             val method = parts[0].uppercase()
             val path = parts[1]
 
-            var contentLength = 0L
+            var contentLength = -1L
+            var expectContinue = false
             var rawFileName = "received_${System.currentTimeMillis()}.bin"
             while (true) {
                 val line = readAsciiLine(input) ?: break
                 if (line.isEmpty()) break
                 if (line.startsWith("Content-Length:", true)) {
-                    contentLength = line.substringAfter(":").trim().toLongOrNull() ?: 0L
+                    contentLength = line.substringAfter(":").trim().toLongOrNull() ?: -1L
                 } else if (line.startsWith("X-File-Name:", true)) {
                     val enc = line.substringAfter(":").trim()
                     rawFileName = try { URLDecoder.decode(enc, "UTF-8") } catch (_: Exception) { enc }
+                } else if (line.startsWith("Expect:", true) && line.contains("100-continue", true)) {
+                    expectContinue = true
                 }
+            }
+
+            if (expectContinue) {
+                output.write("HTTP/1.1 100 Continue\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                output.flush()
             }
 
             // 1. Receiving a file directly on the Receiver Device (`POST /kael-drop`)
             if (method == "POST" && path.startsWith("/kael-drop")) {
-                val safeName = rawFileName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
-                val outFile = createPublicDownloadsFile(safeName)
-                val totalExpected = contentLength.coerceAtLeast(1L)
+                val safeName = rawFileName.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank {
+                    "received_${System.currentTimeMillis()}.bin"
+                }
+                val totalExpected = if (contentLength > 0L) contentLength else 1L
                 val startNs = System.nanoTime()
+                val localDropIp = getLanIpForTarget(remoteIp)
 
                 _transferProgress.value = FileTransferProgressState(
                     phase = TransferPhase.RECEIVING_FROM_PEER,
@@ -513,54 +627,30 @@ class HotspotAndLanSecurityMonitor(private val context: Context? = null) {
                     speedMbps = 0.0,
                     progressPercent = 1,
                     verificationMessage = "Receiving '$safeName' from $remoteIp...",
-                    dropUrl = "http://${getPrimaryLanIp()}:8080",
+                    dropUrl = "http://$localDropIp:8080",
                     timestampMs = System.currentTimeMillis()
                 )
 
-                var receivedBytes = 0L
-                var remaining = contentLength
-                FileOutputStream(outFile).use { fos ->
-                    val buf = ByteArray(16384)
-                    while (remaining > 0) {
-                        val toRead = minOf(buf.size.toLong(), remaining).toInt()
-                        val n = input.read(buf, 0, toRead)
-                        if (n <= 0) break
-                        fos.write(buf, 0, n)
-                        receivedBytes += n
-                        remaining -= n
-
-                        val pct = ((receivedBytes * 100L) / totalExpected).toInt().coerceIn(1, 99)
-                        val elapsedSec = ((System.nanoTime() - startNs) / 1_000_000_000.0).coerceAtLeast(0.05)
-                        val mbps = ((receivedBytes * 8.0) / 1_000_000.0) / elapsedSec
-                        _transferProgress.value = _transferProgress.value.copy(
-                            phase = TransferPhase.RECEIVING_FROM_PEER,
-                            bytesTransferred = receivedBytes,
-                            progressPercent = pct,
-                            speedMbps = mbps,
-                            verificationMessage = "Receiving '$safeName' from $remoteIp ($pct%)..."
-                        )
-                    }
-                }
-
-                // Index in Android Gallery / Downloads MediaStore
-                try {
-                    if (context != null) {
-                        MediaScannerConnection.scanFile(context, arrayOf(outFile.absolutePath), null, null)
-                    }
-                } catch (_: Exception) {}
+                val (savedDisplayPath, receivedBytes) = saveIncomingStreamToDownloads(
+                    safeName = safeName,
+                    input = input,
+                    contentLength = contentLength,
+                    totalExpected = totalExpected,
+                    startNs = startNs,
+                    remoteIp = remoteIp
+                )
 
                 val elapsedSec = ((System.nanoTime() - startNs) / 1_000_000_000.0).coerceAtLeast(0.05)
-                val mbps = ((outFile.length() * 8.0) / 1_000_000.0) / elapsedSec
+                val mbps = ((receivedBytes * 8.0) / 1_000_000.0) / elapsedSec
 
                 val rec = ReceivedFileRecord(
                     fileName = safeName,
                     senderIp = remoteIp,
-                    sizeBytes = outFile.length(),
-                    savedPath = outFile.absolutePath,
+                    sizeBytes = receivedBytes,
+                    savedPath = savedDisplayPath,
                     timestampMs = System.currentTimeMillis()
                 )
                 _receivedFiles.value = (listOf(rec) + _receivedFiles.value).take(30)
-                // Trigger the full-screen "Done Receiving File!" popup dialog on the receiver device
                 _latestReceivedFileAlert.value = rec
                 postReceiverSystemNotification(rec)
 
@@ -568,12 +658,12 @@ class HotspotAndLanSecurityMonitor(private val context: Context? = null) {
                     phase = TransferPhase.COMPLETED_VERIFIED,
                     fileName = safeName,
                     targetOrPeerIp = remoteIp,
-                    bytesTransferred = outFile.length(),
-                    totalBytes = outFile.length(),
+                    bytesTransferred = receivedBytes,
+                    totalBytes = receivedBytes.coerceAtLeast(1L),
                     speedMbps = mbps,
                     progressPercent = 100,
-                    verificationMessage = "DONE RECEIVING (100%): Saved '$safeName' from $remoteIp to ${outFile.parentFile?.name ?: "Downloads"}/${outFile.name}",
-                    dropUrl = "http://${getPrimaryLanIp()}:8080",
+                    verificationMessage = "DONE RECEIVING (100%): Saved '$safeName' from $remoteIp to $savedDisplayPath",
+                    dropUrl = "http://$localDropIp:8080",
                     timestampMs = System.currentTimeMillis()
                 )
 
@@ -584,16 +674,16 @@ class HotspotAndLanSecurityMonitor(private val context: Context? = null) {
                         protocol = "FILE/RECV",
                         sourceIp = remoteIp,
                         sourcePort = client.port,
-                        destIp = getPrimaryLanIp(),
+                        destIp = localDropIp,
                         destPort = 8080,
-                        packetBytes = outFile.length().toInt(),
-                        dnsQueryDomain = "DONE RECEIVING: $safeName (${outFile.length() / 1024} KB)",
+                        packetBytes = receivedBytes.toInt(),
+                        dnsQueryDomain = "DONE RECEIVING: $safeName (${receivedBytes / 1024} KB)",
                         tlsSniHostname = null,
                         direction = "OTHER DEVICE ($remoteIp)"
                     )
                 )
 
-                val resp = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nOK"
+                val resp = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK"
                 output.write(resp.toByteArray())
                 output.flush()
                 return
@@ -604,7 +694,7 @@ class HotspotAndLanSecurityMonitor(private val context: Context? = null) {
                 val file = stagedFile
                 if (file == null || !file.exists()) {
                     val body = "No file is currently staged for download.".toByteArray()
-                    val header = "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: ${body.size}\r\n\r\n"
+                    val header = "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n"
                     output.write(header.toByteArray())
                     output.write(body)
                     output.flush()
@@ -612,6 +702,7 @@ class HotspotAndLanSecurityMonitor(private val context: Context? = null) {
                 }
                 val cleanName = stagedFileName.ifBlank { file.name }.replace("\"", "")
                 val totalBytes = file.length().coerceAtLeast(1L)
+                val localDropIp = getLanIpForTarget(remoteIp)
                 val header = buildString {
                     append("HTTP/1.1 200 OK\r\n")
                     append("Content-Type: application/octet-stream\r\n")
@@ -623,7 +714,8 @@ class HotspotAndLanSecurityMonitor(private val context: Context? = null) {
 
                 val startNs = System.nanoTime()
                 var sentBytes = 0L
-                val buf = ByteArray(16384)
+                var lastUiUpdateMs = 0L
+                val buf = ByteArray(65536)
                 try {
                     file.inputStream().use { fis ->
                         while (true) {
@@ -631,21 +723,25 @@ class HotspotAndLanSecurityMonitor(private val context: Context? = null) {
                             if (n <= 0) break
                             output.write(buf, 0, n)
                             sentBytes += n
-                            val pct = ((sentBytes * 100L) / totalBytes).toInt().coerceIn(1, 99)
-                            val elapsedSec = ((System.nanoTime() - startNs) / 1_000_000_000.0).coerceAtLeast(0.05)
-                            val mbps = ((sentBytes * 8.0) / 1_000_000.0) / elapsedSec
-                            _transferProgress.value = FileTransferProgressState(
-                                phase = TransferPhase.TRANSMITTING_TO_BROWSER,
-                                fileName = cleanName,
-                                targetOrPeerIp = remoteIp,
-                                bytesTransferred = sentBytes,
-                                totalBytes = totalBytes,
-                                speedMbps = mbps,
-                                progressPercent = pct,
-                                verificationMessage = "Transmitting '$cleanName' to $remoteIp ($pct%)...",
-                                dropUrl = "http://${getPrimaryLanIp()}:8080",
-                                timestampMs = System.currentTimeMillis()
-                            )
+                            val nowMs = System.currentTimeMillis()
+                            if (nowMs - lastUiUpdateMs >= 120L || sentBytes >= totalBytes) {
+                                lastUiUpdateMs = nowMs
+                                val pct = ((sentBytes * 100L) / totalBytes).toInt().coerceIn(1, 99)
+                                val elapsedSec = ((System.nanoTime() - startNs) / 1_000_000_000.0).coerceAtLeast(0.05)
+                                val mbps = ((sentBytes * 8.0) / 1_000_000.0) / elapsedSec
+                                _transferProgress.value = FileTransferProgressState(
+                                    phase = TransferPhase.TRANSMITTING_TO_BROWSER,
+                                    fileName = cleanName,
+                                    targetOrPeerIp = remoteIp,
+                                    bytesTransferred = sentBytes,
+                                    totalBytes = totalBytes,
+                                    speedMbps = mbps,
+                                    progressPercent = pct,
+                                    verificationMessage = "Transmitting '$cleanName' to $remoteIp ($pct%)...",
+                                    dropUrl = "http://$localDropIp:8080",
+                                    timestampMs = System.currentTimeMillis()
+                                )
+                            }
                         }
                     }
                     output.flush()
@@ -661,7 +757,7 @@ class HotspotAndLanSecurityMonitor(private val context: Context? = null) {
                         speedMbps = mbps,
                         progressPercent = 100,
                         verificationMessage = "VERIFIED DOWNLOADED: Device $remoteIp received 100% of '$cleanName'.",
-                        dropUrl = "http://${getPrimaryLanIp()}:8080",
+                        dropUrl = "http://$localDropIp:8080",
                         timestampMs = System.currentTimeMillis()
                     )
 
@@ -670,7 +766,7 @@ class HotspotAndLanSecurityMonitor(private val context: Context? = null) {
                             id = packetSeq.incrementAndGet(),
                             timestampMs = System.currentTimeMillis(),
                             protocol = "FILE/DONE",
-                            sourceIp = getPrimaryLanIp(),
+                            sourceIp = localDropIp,
                             sourcePort = 8080,
                             destIp = remoteIp,
                             destPort = client.port,
@@ -726,7 +822,7 @@ class HotspotAndLanSecurityMonitor(private val context: Context? = null) {
                   </style>
                 </head>
                 <body>
-                  <h2>KAEL MobLab • Wi-Fi File Drop</h2>
+                  <h2>KAEL MobLab • Wi-Fi & Hotspot File Drop</h2>
                   $fileSection
                   <div class="card">
                     <h3>Send a File to KAEL MobLab Phone</h3>
@@ -777,6 +873,87 @@ class HotspotAndLanSecurityMonitor(private val context: Context? = null) {
             output.write(html)
             output.flush()
         }
+    }
+
+    /**
+     * Streams incoming bytes directly into Android's public Downloads/KAEL_MobLab folder
+     * via MediaStore.Downloads on Android 10-15 (Scoped Storage safe, zero extra permissions),
+     * falling back to File I/O on older Android versions.
+     */
+    private fun saveIncomingStreamToDownloads(
+        safeName: String,
+        input: InputStream,
+        contentLength: Long,
+        totalExpected: Long,
+        startNs: Long,
+        remoteIp: String
+    ): Pair<String, Long> {
+        fun copyStreamWithProgress(out: OutputStream): Long {
+            var receivedBytes = 0L
+            var remaining = contentLength
+            var lastUiUpdateMs = 0L
+            val buf = ByteArray(65536)
+            while (contentLength < 0L || remaining > 0L) {
+                val toRead = if (contentLength < 0L) buf.size else minOf(buf.size.toLong(), remaining).toInt()
+                val n = input.read(buf, 0, toRead)
+                if (n <= 0) break
+                out.write(buf, 0, n)
+                receivedBytes += n
+                if (contentLength >= 0L) remaining -= n
+                val nowMs = System.currentTimeMillis()
+                if (nowMs - lastUiUpdateMs >= 120L) {
+                    lastUiUpdateMs = nowMs
+                    val pct = ((receivedBytes * 100L) / totalExpected).toInt().coerceIn(1, 99)
+                    val elapsedSec = ((System.nanoTime() - startNs) / 1_000_000_000.0).coerceAtLeast(0.05)
+                    val mbps = ((receivedBytes * 8.0) / 1_000_000.0) / elapsedSec
+                    _transferProgress.value = _transferProgress.value.copy(
+                        phase = TransferPhase.RECEIVING_FROM_PEER,
+                        bytesTransferred = receivedBytes,
+                        progressPercent = pct,
+                        speedMbps = mbps,
+                        verificationMessage = "Receiving '$safeName' from $remoteIp ($pct%)..."
+                    )
+                }
+            }
+            out.flush()
+            return receivedBytes
+        }
+
+        // Android 10+ (API 29+): Scoped-storage safe MediaStore.Downloads
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && context != null) {
+            try {
+                val resolver = context.contentResolver
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, safeName)
+                    put(MediaStore.Downloads.MIME_TYPE, "application/octet-stream")
+                    put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/KAEL_MobLab")
+                    put(MediaStore.Downloads.IS_PENDING, 1)
+                }
+                val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                if (uri != null) {
+                    val bytes = resolver.openOutputStream(uri)?.use { os ->
+                        copyStreamWithProgress(os)
+                    } ?: 0L
+                    val doneValues = ContentValues().apply {
+                        put(MediaStore.Downloads.IS_PENDING, 0)
+                    }
+                    resolver.update(uri, doneValues, null, null)
+                    return "Downloads/KAEL_MobLab/$safeName" to bytes
+                }
+            } catch (_: Exception) {}
+        }
+
+        // Fallback for Android 9 and below or if MediaStore insert fails
+        val outFile = createPublicDownloadsFile(safeName)
+        val bytes = FileOutputStream(outFile).use { fos ->
+            copyStreamWithProgress(fos)
+        }
+        try {
+            if (context != null) {
+                MediaScannerConnection.scanFile(context, arrayOf(outFile.absolutePath), null, null)
+            }
+        } catch (_: Exception) {}
+        return outFile.absolutePath to bytes
     }
 
     private fun createPublicDownloadsFile(safeName: String): File {
