@@ -5,6 +5,8 @@ import ai.kael.moblab.model.*
 import ai.kael.moblab.security.FileTransferProgressState
 import ai.kael.moblab.security.HotspotAndLanSecurityMonitor
 import ai.kael.moblab.security.KaelVpnPacketService
+import ai.kael.moblab.update.KaelAppUpdater
+import ai.kael.moblab.update.UpdateInfo
 import ai.kael.moblab.security.ReceivedFileRecord
 import ai.kael.moblab.security.TransferPhase
 import ai.kael.moblab.security.WifiLabScreen
@@ -201,6 +203,14 @@ fun KaelGlassRoot(
     var ifaceStats by remember { mutableStateOf<List<InterfaceTrafficStat>>(emptyList()) }
     var selectedTargetIpForFile by remember { mutableStateOf("") }
 
+    // GitHub Auto-Update state
+    var updateInfo by remember { mutableStateOf<UpdateInfo?>(null) }
+    var isCheckingUpdate by remember { mutableStateOf(false) }
+    var isDownloadingUpdate by remember { mutableStateOf(false) }
+    var updateDownloadProgress by remember { mutableStateOf(0f) }
+    var updateStatusMessage by remember { mutableStateOf<String?>(null) }
+    var showUpdateDialog by remember { mutableStateOf(false) }
+
     val filePickerLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.GetContent()
     ) { uri: Uri? ->
@@ -267,6 +277,14 @@ fun KaelGlassRoot(
         permLauncher.launch(perms.toTypedArray())
 
         hotspotMonitor.startLanFileServer(scope, 8080)
+        // Automatically check GitHub Releases for a newer KAEL MobLab APK
+        isCheckingUpdate = true
+        val latestRel = KaelAppUpdater.checkForUpdate()
+        updateInfo = latestRel
+        isCheckingUpdate = false
+        if (latestRel.ok && KaelAppUpdater.isNewerVersion(latestRel.tag, BuildConfig.VERSION_NAME)) {
+            showUpdateDialog = true
+        }
         fileServerActive = true
 
         netPerf = networkEngine.runDiagnostics(runThroughputTest = false)
@@ -708,7 +726,51 @@ fun KaelGlassRoot(
 
                     KaelNavTab.HARDWARE -> HardwareCapabilitiesGlassView(
                         capabilities = capabilities,
-                        onReinspect = { capabilities = capabilityEngine.inspectAllCapabilities() }
+                        onReinspect = { capabilities = capabilityEngine.inspectAllCapabilities() },
+                        updateInfo = updateInfo,
+                        isCheckingUpdate = isCheckingUpdate,
+                        isDownloadingUpdate = isDownloadingUpdate,
+                        updateDownloadProgress = updateDownloadProgress,
+                        updateStatusMessage = updateStatusMessage,
+                        onCheckForUpdate = {
+                            if (!isCheckingUpdate && !isDownloadingUpdate) {
+                                scope.launch {
+                                    isCheckingUpdate = true
+                                    updateStatusMessage = "Checking GitHub Releases..."
+                                    val info = KaelAppUpdater.checkForUpdate()
+                                    updateInfo = info
+                                    isCheckingUpdate = false
+                                    updateStatusMessage = when {
+                                        !info.ok -> "Check failed: ${info.error ?: "Unable to reach GitHub"}"
+                                        KaelAppUpdater.isNewerVersion(info.tag, BuildConfig.VERSION_NAME) ->
+                                            "New update available: ${info.tag}!"
+                                        else -> "You're up to date (v${BuildConfig.VERSION_NAME})."
+                                    }
+                                }
+                            }
+                        },
+                        onDownloadAndInstall = { url ->
+                            if (!isDownloadingUpdate && url.isNotBlank()) {
+                                scope.launch {
+                                    isDownloadingUpdate = true
+                                    updateDownloadProgress = 0.02f
+                                    updateStatusMessage = "Downloading latest APK..."
+                                    val res = KaelAppUpdater.downloadAndInstallApk(context, url) { p ->
+                                        updateDownloadProgress = p
+                                    }
+                                    isDownloadingUpdate = false
+                                    updateStatusMessage = res.fold(
+                                        onSuccess = { "APK ready — follow Android's install prompt." },
+                                        onFailure = { it.message ?: "Update download failed" }
+                                    )
+                                }
+                            }
+                        },
+                        onOpenReleasePage = { url ->
+                            try {
+                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url.ifBlank { KaelAppUpdater.GITHUB_RELEASES_URL })))
+                            } catch (_: Exception) {}
+                        }
                     )
 
                     KaelNavTab.TOOLS -> SensorsAndToolsGlassView(
@@ -723,6 +785,43 @@ fun KaelGlassRoot(
                 SignalMapGlassModal(
                     surveyPoints = surveyPoints,
                     onDismiss = { showSignalMapModal = false }
+                )
+            }
+
+            val pendingUpdate = updateInfo
+            if (showUpdateDialog && pendingUpdate != null && pendingUpdate.ok &&
+                KaelAppUpdater.isNewerVersion(pendingUpdate.tag, BuildConfig.VERSION_NAME)
+            ) {
+                UpdateAvailableDialog(
+                    info = pendingUpdate,
+                    isDownloading = isDownloadingUpdate,
+                    downloadProgress = updateDownloadProgress,
+                    statusMessage = updateStatusMessage,
+                    onUpdateNow = {
+                        if (!isDownloadingUpdate && pendingUpdate.downloadUrl.isNotBlank()) {
+                            scope.launch {
+                                isDownloadingUpdate = true
+                                updateDownloadProgress = 0.02f
+                                updateStatusMessage = "Downloading ${pendingUpdate.tag}..."
+                                val res = KaelAppUpdater.downloadAndInstallApk(context, pendingUpdate.downloadUrl) { p ->
+                                    updateDownloadProgress = p
+                                }
+                                isDownloadingUpdate = false
+                                updateStatusMessage = res.fold(
+                                    onSuccess = { "Installer opened — confirm update on Android." },
+                                    onFailure = { it.message ?: "Update failed" }
+                                )
+                            }
+                        }
+                    },
+                    onOpenReleasePage = {
+                        try {
+                            context.startActivity(
+                                Intent(Intent.ACTION_VIEW, Uri.parse(pendingUpdate.releaseUrl.ifBlank { KaelAppUpdater.GITHUB_RELEASES_URL }))
+                            )
+                        } catch (_: Exception) {}
+                    },
+                    onDismiss = { if (!isDownloadingUpdate) showUpdateDialog = false }
                 )
             }
 
@@ -1959,9 +2058,20 @@ fun PacketToggleRow(
 @Composable
 fun HardwareCapabilitiesGlassView(
     capabilities: List<HardwareCapabilityItem>,
-    onReinspect: () -> Unit
+    onReinspect: () -> Unit,
+    updateInfo: UpdateInfo?,
+    isCheckingUpdate: Boolean,
+    isDownloadingUpdate: Boolean,
+    updateDownloadProgress: Float,
+    updateStatusMessage: String?,
+    onCheckForUpdate: () -> Unit,
+    onDownloadAndInstall: (String) -> Unit,
+    onOpenReleasePage: (String) -> Unit
 ) {
     val readyCount = capabilities.count { it.status == CapabilityStatus.SUPPORTED }
+    val hasNewerRelease = updateInfo != null &&
+        updateInfo.ok &&
+        KaelAppUpdater.isNewerVersion(updateInfo.tag, BuildConfig.VERSION_NAME)
 
     LazyColumn(
         modifier = Modifier
@@ -1970,6 +2080,119 @@ fun HardwareCapabilitiesGlassView(
         verticalArrangement = Arrangement.spacedBy(12.dp),
         contentPadding = PaddingValues(bottom = 16.dp)
     ) {
+        // 0. GitHub Auto-Updater Card
+        item {
+            GlassCard(
+                title = "App Updates (GitHub Releases)",
+                subtitle = "Installed: v${BuildConfig.VERSION_NAME} • Checks kzen390-debug/kael-moblab",
+                badgeText = when {
+                    isDownloadingUpdate -> "${(updateDownloadProgress * 100).roundToInt()}%"
+                    hasNewerRelease -> "Update ${updateInfo?.tag}"
+                    isCheckingUpdate -> "Checking..."
+                    else -> "v${BuildConfig.VERSION_NAME}"
+                },
+                badgeColor = if (hasNewerRelease) MintEmerald else SkyCyan
+            ) {
+                val latestLabel = when {
+                    isCheckingUpdate -> "Checking latest GitHub release..."
+                    updateInfo == null -> "Tap Check for Updates to query GitHub Releases."
+                    !updateInfo.ok -> updateInfo.error ?: "Unable to check updates."
+                    hasNewerRelease -> {
+                        val sizeMb = if (updateInfo.apkSizeBytes > 0L) {
+                            " • ${"%.1f".format(updateInfo.apkSizeBytes / 1_048_576.0)} MB"
+                        } else ""
+                        "New version ${updateInfo.tag} is available$sizeMb"
+                    }
+                    else -> "Up to date (latest on GitHub: ${updateInfo.tag})"
+                }
+                Text(
+                    text = latestLabel,
+                    color = if (hasNewerRelease) MintEmerald else TextBright,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+
+                if (isDownloadingUpdate) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    SmoothProgressBar(
+                        score = (updateDownloadProgress * 100f).roundToInt().coerceIn(0, 100),
+                        color = MintEmerald
+                    )
+                }
+
+                if (!updateStatusMessage.isNullOrBlank()) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = updateStatusMessage,
+                        color = TextSoft,
+                        fontSize = 11.sp
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (hasNewerRelease && updateInfo?.directDownloadAvailable == true) {
+                        Button(
+                            onClick = { onDownloadAndInstall(updateInfo.downloadUrl) },
+                            enabled = !isDownloadingUpdate,
+                            shape = RoundedCornerShape(14.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = MintEmerald,
+                                contentColor = DeepBase
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(42.dp)
+                        ) {
+                            Text(
+                                text = if (isDownloadingUpdate) "Downloading..." else "Update Now",
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
+                    OutlinedButton(
+                        onClick = onCheckForUpdate,
+                        enabled = !isCheckingUpdate && !isDownloadingUpdate,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(42.dp)
+                    ) {
+                        Text(
+                            text = if (isCheckingUpdate) "Checking..." else "Check Updates",
+                            color = SkyCyan,
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                }
+
+                if (updateInfo?.releaseUrl?.isNotBlank() == true) {
+                    Spacer(modifier = Modifier.height(4.dp))
+                    TextButton(
+                        onClick = { onOpenReleasePage(updateInfo.releaseUrl) },
+                        contentPadding = PaddingValues(0.dp)
+                    ) {
+                        Text(
+                            text = "Open Release on GitHub",
+                            color = TextSoft,
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                }
+            }
+        }
+
         item {
             GlassCard(
                 title = "Your Phone's Hardware Capabilities",
@@ -2511,4 +2734,152 @@ private fun saveSurveyReportToFile(
     }
     file.writeText(json)
     return file
+}
+
+
+@Composable
+fun UpdateAvailableDialog(
+    info: UpdateInfo,
+    isDownloading: Boolean,
+    downloadProgress: Float,
+    statusMessage: String?,
+    onUpdateNow: () -> Unit,
+    onOpenReleasePage: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xCC060913))
+            .clickable(enabled = !isDownloading, onClick = onDismiss)
+            .padding(20.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        GlassSurface(
+            shape = RoundedCornerShape(24.dp),
+            contentPadding = PaddingValues(20.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(enabled = false) {}
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Update Available",
+                        color = TextBright,
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    GlassPill(text = info.tag, color = MintEmerald)
+                }
+
+                val sizeText = if (info.apkSizeBytes > 0L) {
+                    " • ${"%.1f".format(info.apkSizeBytes / 1_048_576.0)} MB"
+                } else ""
+                Text(
+                    text = "Installed: v${BuildConfig.VERSION_NAME} → Latest: ${info.tag}$sizeText",
+                    color = SkyCyan,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+
+                if (info.changelog.isNotBlank()) {
+                    Text(
+                        text = info.changelog.take(360),
+                        color = TextSoft,
+                        fontSize = 12.sp,
+                        lineHeight = 17.sp,
+                        maxLines = 8,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                if (isDownloading) {
+                    SmoothProgressBar(
+                        score = (downloadProgress * 100f).roundToInt().coerceIn(0, 100),
+                        color = MintEmerald
+                    )
+                    Text(
+                        text = "Downloading APK... ${(downloadProgress * 100f).roundToInt()}%",
+                        color = MintEmerald,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                } else if (!statusMessage.isNullOrBlank()) {
+                    Text(
+                        text = statusMessage,
+                        color = WarmAmber,
+                        fontSize = 11.sp
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    if (info.directDownloadAvailable) {
+                        Button(
+                            onClick = onUpdateNow,
+                            enabled = !isDownloading,
+                            shape = RoundedCornerShape(14.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = MintEmerald,
+                                contentColor = DeepBase
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(44.dp)
+                        ) {
+                            Text(
+                                text = if (isDownloading) "Downloading..." else "Update Now",
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 13.sp,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    } else {
+                        Button(
+                            onClick = onOpenReleasePage,
+                            shape = RoundedCornerShape(14.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = SkyCyan,
+                                contentColor = DeepBase
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(44.dp)
+                        ) {
+                            Text(
+                                text = "Open GitHub",
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 13.sp,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
+
+                    OutlinedButton(
+                        onClick = onDismiss,
+                        enabled = !isDownloading,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.height(44.dp)
+                    ) {
+                        Text(
+                            text = "Later",
+                            color = TextSoft,
+                            fontSize = 13.sp,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                }
+            }
+        }
+    }
 }

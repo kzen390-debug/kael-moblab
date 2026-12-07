@@ -35,7 +35,7 @@ jobs:
 
       - name: Build Debug APK
         run: |
-          ./gradlew testDebugUnitTest assembleDebug --no-daemon --stacktrace
+          ./gradlew testDebugUnitTest assembleDebug -PkaelVersionCode=${{ github.run_number }} -PkaelVersionName=1.0.${{ github.run_number }} --no-daemon --stacktrace
           cp app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/debug/KAEL-MobLab-v1.0.${{ github.run_number }}.apk
           ls -lh app/build/outputs/apk/debug/
 

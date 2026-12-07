@@ -12,8 +12,8 @@ android {
         applicationId = "ai.kael.moblab"
         minSdk = 28
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = (project.findProperty("kaelVersionCode") as? String)?.toIntOrNull() ?: 1
+        versionName = (project.findProperty("kaelVersionName") as? String) ?: "1.0.0"
     }
 
     buildTypes {
