@@ -1,6 +1,7 @@
 package ai.kael.moblab.security
 
 import ai.kael.moblab.model.WifiSnapshot
+import ai.kael.moblab.ui.LiveMonitorSection
 import android.content.Context
 import android.content.pm.PackageManager
 import android.hardware.usb.UsbManager
@@ -111,6 +112,8 @@ fun WifiLabScreen(wifiSnapshot: WifiSnapshot) {
         }
 
         NearbyWifiScannerCard(context)
+
+        LiveMonitorSection(context = context, wifiSnapshot = wifiSnapshot)
 
         FieldReconCard(context = context, wifiSnapshot = wifiSnapshot)
 
