@@ -320,6 +320,12 @@ internal fun WifiPmkidAuditCard(context: Context) {
                     WifiPmkidAuditStatus.CANCELLED -> {
                         Text("Audit stopped.", color = MaterialTheme.colorScheme.onSurface)
                     }
+                    WifiPmkidAuditStatus.UNSUPPORTED_PROTOCOL -> {
+                        Text(
+                            audit.note ?: "Unsupported Wi-Fi protocol (WPA3-SAE is not supported).",
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
                 }
                 val metrics = WifiPmkidAuditMetrics.calculate(audit.testedCandidates, elapsedMillis)
                 Text(
