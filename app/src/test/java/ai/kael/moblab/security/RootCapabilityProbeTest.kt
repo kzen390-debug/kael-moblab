@@ -11,6 +11,7 @@ import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 class RootCapabilityProbeTest {
 
@@ -18,7 +19,7 @@ class RootCapabilityProbeTest {
         object : Process() {
             override fun getInputStream(): InputStream = ByteArrayInputStream(stdout.toByteArray())
             override fun getOutputStream() = ByteArrayOutputStream()
-            override fun getErrorStream() = ByteArrayOutputStream()
+            override fun getErrorStream(): InputStream = ByteArrayInputStream(ByteArray(0))
             override fun waitFor() = exit
             override fun waitFor(timeout: Long, unit: TimeUnit) = true
             override fun exitValue() = exit
@@ -64,10 +65,9 @@ class RootCapabilityProbeTest {
     fun probeCachedRespectsTtlAndInvalidate() = runBlocking {
         RootCapabilityProbe.invalidate()
         var calls = 0
-        val exec: suspend (String, Long) -> RootCapabilityProbe.CmdOutcome = { cmd, _ ->
+        val exec: suspend (String, Long) -> RootCapabilityProbe.CmdOutcome = { _, _ ->
             calls++
-            if (cmd == "id") RootCapabilityProbe.CmdOutcome(1, "", false)
-            else RootCapabilityProbe.CmdOutcome(1, "", false)
+            RootCapabilityProbe.CmdOutcome(1, "", false)
         }
         RootCapabilityProbe.probeCached(exec = exec)
         RootCapabilityProbe.probeCached(exec = exec)
@@ -151,7 +151,7 @@ class RootCapabilityProbeTest {
     fun capturePcapBailsQuicklyWhenSuStallsBeforePid() = runBlocking {
         val dir = File(System.getProperty("java.io.tmpdir"), "kael-stall-${System.nanoTime()}").apply { mkdirs() }
         val outFile = File(dir, "stall.pcap")
-        @Volatile var killed = false
+        val killed = AtomicBoolean(false)
         try {
             val t0 = System.currentTimeMillis()
             val res = RootCapabilityProbe.capturePcap(
@@ -164,18 +164,18 @@ class RootCapabilityProbeTest {
                 object : Process() {
                     override fun getInputStream(): InputStream = object : InputStream() {
                         override fun read(): Int {
-                            while (!killed) runCatching { Thread.sleep(20) }
+                            while (!killed.get()) runCatching { Thread.sleep(20) }
                             return -1
                         }
                     }
                     override fun getOutputStream() = ByteArrayOutputStream()
-                    override fun getErrorStream() = ByteArrayOutputStream()
+                    override fun getErrorStream(): InputStream = ByteArrayInputStream(ByteArray(0))
                     override fun waitFor() = 0
-                    override fun waitFor(timeout: Long, unit: TimeUnit) = killed
+                    override fun waitFor(timeout: Long, unit: TimeUnit) = killed.get()
                     override fun exitValue() = 137
-                    override fun destroy() { killed = true }
-                    override fun destroyForcibly(): Process { killed = true; return this }
-                    override fun isAlive() = !killed
+                    override fun destroy() { killed.set(true) }
+                    override fun destroyForcibly(): Process { killed.set(true); return this }
+                    override fun isAlive() = !killed.get()
                 }
             }
             val elapsed = System.currentTimeMillis() - t0

@@ -5,9 +5,11 @@ import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 class NeighbourTableTest {
 
@@ -29,33 +31,33 @@ class NeighbourTableTest {
 
     @Test
     fun watchdogKillsProcessThatNeverClosesStdout() = runBlocking {
-        @Volatile var destroyed = false
+        val destroyed = AtomicBoolean(false)
         val fake = object : Process() {
             override fun getInputStream(): InputStream = object : InputStream() {
                 override fun read(): Int {
-                    while (!destroyed) {
+                    while (!destroyed.get()) {
                         runCatching { Thread.sleep(20) }
                     }
                     return -1
                 }
             }
             override fun getOutputStream() = ByteArrayOutputStream()
-            override fun getErrorStream() = ByteArrayOutputStream()
+            override fun getErrorStream(): InputStream = ByteArrayInputStream(ByteArray(0))
             override fun waitFor() = 0
-            override fun waitFor(timeout: Long, unit: TimeUnit) = destroyed
-            override fun exitValue() = if (destroyed) 137 else 0
+            override fun waitFor(timeout: Long, unit: TimeUnit) = destroyed.get()
+            override fun exitValue() = if (destroyed.get()) 137 else 0
             override fun destroy() = Unit
             override fun destroyForcibly(): Process {
-                destroyed = true
+                destroyed.set(true)
                 return this
             }
-            override fun isAlive() = !destroyed
+            override fun isAlive() = !destroyed.get()
         }
 
         val result = withTimeout(2_000) {
             NeighbourTable.fromIpNeigh(timeoutMs = 200L) { fake }
         }
-        assertTrue(destroyed)
+        assertTrue(destroyed.get())
         assertTrue(result.isEmpty())
     }
 }
