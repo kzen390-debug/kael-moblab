@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!--
+      Keep cleartextTrafficPermitted="true" in base-config: an HTTP banner/header
+      inspector over arbitrary LAN IPv4 addresses cannot be wildcarded by domain.
+    -->
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>
