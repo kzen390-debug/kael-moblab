@@ -16,7 +16,36 @@ import javax.net.ssl.HttpsURLConnection
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
+enum class SpeedTestPhase {
+    IDLE,
+    PING,
+    DOWNLOAD,
+    UPLOAD,
+    DONE,
+    ERROR
+}
+
+data class SpeedTestSnapshot(
+    val phase: SpeedTestPhase = SpeedTestPhase.IDLE,
+    val progress: Float = 0f,
+    val pingMs: Double? = null,
+    val jitterMs: Double? = null,
+    val downloadMbps: Double? = null,
+    val uploadMbps: Double? = null,
+    val liveMbps: Double? = null,
+    val transportLabel: String = "",
+    val dataUsedMb: Double = 0.0,
+    val errorMessage: String? = null,
+    val timestampMs: Long = 0L
+)
+
 class NetworkDiagnosticsEngine(private val context: Context) {
+
+    companion object {
+        private const val SPEED_HOST = "speed.cloudflare.com"
+        private const val DOWN_PATH = "/__down"
+        private const val UP_PATH = "/__up"
+    }
 
     suspend fun runDiagnostics(
         targetHost: String = "1.1.1.1",
@@ -98,19 +127,21 @@ class NetworkDiagnosticsEngine(private val context: Context) {
             httpsMs = (System.nanoTime() - t0) / 1_000_000.0
         } catch (_: Exception) {}
 
-        // 4. Optional bounded download test (256 KB controlled payload)
+        // 4. Optional bounded download + upload test
         var dlMbps: Double? = null
+        var ulMbps: Double? = null
         var dataUsedKb = 4
         if (runThroughputTest) {
             try {
                 val t0 = System.nanoTime()
-                val conn = (URL("https://speed.cloudflare.com/__down?bytes=262144").openConnection() as HttpsURLConnection).apply {
-                    connectTimeout = 4000
-                    readTimeout = 4000
+                val dlUrl = URL("https", SPEED_HOST, "$DOWN_PATH?bytes=524288")
+                val conn = (dlUrl.openConnection() as HttpsURLConnection).apply {
+                    connectTimeout = 5000
+                    readTimeout = 5000
                 }
                 var bytesRead = 0L
                 conn.inputStream.use { input ->
-                    val buf = ByteArray(8192)
+                    val buf = ByteArray(16384)
                     while (true) {
                         val n = input.read(buf)
                         if (n <= 0) break
@@ -124,6 +155,37 @@ class NetworkDiagnosticsEngine(private val context: Context) {
                     dataUsedKb += (bytesRead / 1024).toInt()
                 }
             } catch (_: Exception) {}
+
+            try {
+                val uploadBytes = 262_144
+                val payload = ByteArray(16384) { 0x4B }
+                val t0 = System.nanoTime()
+                val ulUrl = URL("https", SPEED_HOST, UP_PATH)
+                val conn = (ulUrl.openConnection() as HttpsURLConnection).apply {
+                    connectTimeout = 5000
+                    readTimeout = 6000
+                    requestMethod = "POST"
+                    doOutput = true
+                    setRequestProperty("Content-Type", "application/octet-stream")
+                    setFixedLengthStreamingMode(uploadBytes)
+                }
+                var bytesSent = 0L
+                conn.outputStream.use { output ->
+                    while (bytesSent < uploadBytes) {
+                        val chunk = minOf(payload.size.toLong(), uploadBytes - bytesSent).toInt()
+                        output.write(payload, 0, chunk)
+                        bytesSent += chunk
+                    }
+                    output.flush()
+                }
+                conn.responseCode
+                conn.disconnect()
+                val seconds = (System.nanoTime() - t0) / 1_000_000_000.0
+                if (seconds > 0 && bytesSent > 0) {
+                    ulMbps = ((bytesSent * 8.0) / 1_000_000.0) / seconds
+                    dataUsedKb += (bytesSent / 1024).toInt()
+                }
+            } catch (_: Exception) {}
         }
 
         NetworkPerfResult(
@@ -135,12 +197,207 @@ class NetworkDiagnosticsEngine(private val context: Context) {
             dnsLookupMs = dnsMs,
             httpsHandshakeMs = httpsMs,
             downloadMbps = dlMbps,
-            uploadMbps = null,
+            uploadMbps = ulMbps,
             estimatedDataUsedKb = dataUsedKb,
             dnsServers = dnsServers,
             localInterfaceIps = localIps,
             timestampMs = now
         )
+    }
+
+    suspend fun runSpeedTest(
+        targetHost: String = "1.1.1.1",
+        onUpdate: (SpeedTestSnapshot) -> Unit = {}
+    ): SpeedTestSnapshot = withContext(Dispatchers.IO) {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        val activeNet = cm?.activeNetwork
+        val caps = activeNet?.let { cm.getNetworkCapabilities(it) }
+        val transportLabel = when {
+            caps == null -> "OFFLINE"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) -> "VPN"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "Wi-Fi"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "Mobile Data"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "Ethernet"
+            else -> "Active"
+        }
+
+        var snap = SpeedTestSnapshot(
+            phase = SpeedTestPhase.PING,
+            progress = 0.05f,
+            transportLabel = transportLabel,
+            timestampMs = System.currentTimeMillis()
+        )
+        onUpdate(snap)
+
+        if (caps == null) {
+            snap = snap.copy(
+                phase = SpeedTestPhase.ERROR,
+                progress = 0f,
+                errorMessage = "No active internet connection detected.",
+                timestampMs = System.currentTimeMillis()
+            )
+            onUpdate(snap)
+            return@withContext snap
+        }
+
+        // Phase 1: Ping & Jitter (5 TCP-443 probes)
+        val rtts = mutableListOf<Double>()
+        for (i in 0 until 5) {
+            val startNs = System.nanoTime()
+            try {
+                Socket().use { socket ->
+                    socket.connect(InetSocketAddress(targetHost, 443), 1800)
+                }
+                rtts.add((System.nanoTime() - startNs) / 1_000_000.0)
+            } catch (_: Exception) {}
+            val curPing = if (rtts.isNotEmpty()) rtts.average() else null
+            val curJitter = if (rtts.size >= 2) {
+                var sum = 0.0
+                for (j in 1 until rtts.size) sum += abs(rtts[j] - rtts[j - 1])
+                sum / (rtts.size - 1)
+            } else if (rtts.size == 1) 0.0 else null
+            snap = snap.copy(
+                progress = 0.05f + ((i + 1) / 5f) * 0.15f,
+                pingMs = curPing,
+                jitterMs = curJitter
+            )
+            onUpdate(snap)
+        }
+
+        // Phase 2: Download Speed (up to 5 MB or 6.5s max)
+        snap = snap.copy(phase = SpeedTestPhase.DOWNLOAD, progress = 0.22f, liveMbps = 0.0)
+        onUpdate(snap)
+
+        var totalBytesUsed = 0L
+        var dlMbps: Double? = null
+        var dlError: String? = null
+        try {
+            val targetBytes = 5_242_880L
+            val maxDurationMs = 6_500L
+            val dlUrl = URL("https", SPEED_HOST, "$DOWN_PATH?bytes=$targetBytes")
+            val conn = (dlUrl.openConnection() as HttpsURLConnection).apply {
+                connectTimeout = 5000
+                readTimeout = 6000
+                setRequestProperty("Cache-Control", "no-cache")
+            }
+            val startNs = System.nanoTime()
+            var bytesRead = 0L
+            var lastEmitMs = 0L
+            conn.inputStream.use { input ->
+                val buf = ByteArray(16_384)
+                while (true) {
+                    val n = input.read(buf)
+                    if (n <= 0) break
+                    bytesRead += n
+                    val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+                    if (elapsedMs - lastEmitMs >= 150L) {
+                        lastEmitMs = elapsedMs
+                        val sec = elapsedMs.coerceAtLeast(1L) / 1000.0
+                        val mbps = ((bytesRead * 8.0) / 1_000_000.0) / sec
+                        val frac = maxOf(
+                            bytesRead.toFloat() / targetBytes.toFloat(),
+                            elapsedMs.toFloat() / maxDurationMs.toFloat()
+                        ).coerceIn(0f, 1f)
+                        snap = snap.copy(
+                            progress = 0.22f + frac * 0.38f,
+                            downloadMbps = mbps,
+                            liveMbps = mbps,
+                            dataUsedMb = (totalBytesUsed + bytesRead) / 1_048_576.0
+                        )
+                        onUpdate(snap)
+                    }
+                    if (elapsedMs >= maxDurationMs) break
+                }
+            }
+            conn.disconnect()
+            val totalSec = (System.nanoTime() - startNs) / 1_000_000_000.0
+            if (bytesRead > 0 && totalSec > 0.0) {
+                dlMbps = ((bytesRead * 8.0) / 1_000_000.0) / totalSec
+                totalBytesUsed += bytesRead
+            }
+        } catch (e: Exception) {
+            dlError = e.message ?: "Download test failed"
+        }
+
+        snap = snap.copy(
+            phase = SpeedTestPhase.UPLOAD,
+            progress = 0.62f,
+            downloadMbps = dlMbps,
+            liveMbps = 0.0,
+            dataUsedMb = totalBytesUsed / 1_048_576.0
+        )
+        onUpdate(snap)
+
+        // Phase 3: Upload Speed (up to 2 MB or 6.5s max)
+        var ulMbps: Double? = null
+        var ulError: String? = null
+        try {
+            val targetBytes = 2_097_152L
+            val maxDurationMs = 6_500L
+            val chunk = ByteArray(16_384) { 0x4B }
+            val ulUrl = URL("https", SPEED_HOST, UP_PATH)
+            val conn = (ulUrl.openConnection() as HttpsURLConnection).apply {
+                connectTimeout = 5000
+                readTimeout = 8000
+                requestMethod = "POST"
+                doOutput = true
+                setRequestProperty("Content-Type", "application/octet-stream")
+                setChunkedStreamingMode(16_384)
+            }
+            val startNs = System.nanoTime()
+            var bytesSent = 0L
+            var lastEmitMs = 0L
+            conn.outputStream.use { output ->
+                while (bytesSent < targetBytes) {
+                    val toWrite = minOf(chunk.size.toLong(), targetBytes - bytesSent).toInt()
+                    output.write(chunk, 0, toWrite)
+                    bytesSent += toWrite
+                    val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+                    if (elapsedMs - lastEmitMs >= 150L) {
+                        lastEmitMs = elapsedMs
+                        val sec = elapsedMs.coerceAtLeast(1L) / 1000.0
+                        val mbps = ((bytesSent * 8.0) / 1_000_000.0) / sec
+                        val frac = maxOf(
+                            bytesSent.toFloat() / targetBytes.toFloat(),
+                            elapsedMs.toFloat() / maxDurationMs.toFloat()
+                        ).coerceIn(0f, 1f)
+                        snap = snap.copy(
+                            progress = 0.62f + frac * 0.36f,
+                            uploadMbps = mbps,
+                            liveMbps = mbps,
+                            dataUsedMb = (totalBytesUsed + bytesSent) / 1_048_576.0
+                        )
+                        onUpdate(snap)
+                    }
+                    if (elapsedMs >= maxDurationMs) break
+                }
+                output.flush()
+            }
+            try { conn.responseCode } catch (_: Exception) {}
+            conn.disconnect()
+            val totalSec = (System.nanoTime() - startNs) / 1_000_000_000.0
+            if (bytesSent > 0 && totalSec > 0.0) {
+                ulMbps = ((bytesSent * 8.0) / 1_000_000.0) / totalSec
+                totalBytesUsed += bytesSent
+            }
+        } catch (e: Exception) {
+            ulError = e.message ?: "Upload test failed"
+        }
+
+        val finalPhase = if (dlMbps == null && ulMbps == null) SpeedTestPhase.ERROR else SpeedTestPhase.DONE
+        val finalErr = if (finalPhase == SpeedTestPhase.ERROR) (dlError ?: ulError ?: "Speed test unreachable") else null
+        snap = snap.copy(
+            phase = finalPhase,
+            progress = if (finalPhase == SpeedTestPhase.DONE) 1f else 0f,
+            downloadMbps = dlMbps,
+            uploadMbps = ulMbps,
+            liveMbps = null,
+            dataUsedMb = totalBytesUsed / 1_048_576.0,
+            errorMessage = finalErr,
+            timestampMs = System.currentTimeMillis()
+        )
+        onUpdate(snap)
+        snap
     }
 
     private fun collectLocalInterfaceIps(): List<String> {

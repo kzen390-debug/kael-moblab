@@ -9,6 +9,7 @@ import ai.kael.moblab.update.KaelAppUpdater
 import ai.kael.moblab.update.UpdateInfo
 import ai.kael.moblab.ui.MultiSimNetworksCard
 import ai.kael.moblab.ui.NetworkBoosterCard
+import ai.kael.moblab.ui.NetworkSpeedTestCard
 import ai.kael.moblab.ui.SignalOscilloscopeCard
 import ai.kael.moblab.security.ReceivedFileRecord
 import ai.kael.moblab.security.TransferPhase
@@ -223,6 +224,8 @@ fun KaelGlassRoot(
     var wifiHistory by remember { mutableStateOf<List<Int>>(emptyList()) }
     var boostReport by remember { mutableStateOf<NetworkBoostReport?>(null) }
     var isBoostingNetwork by remember { mutableStateOf(false) }
+    var speedTestState by remember { mutableStateOf(SpeedTestSnapshot()) }
+    var isRunningSpeedTest by remember { mutableStateOf(false) }
 
     val filePickerLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.GetContent()
@@ -587,6 +590,45 @@ fun KaelGlassRoot(
                             sim1History = emptyList()
                             sim2History = emptyList()
                             wifiHistory = emptyList()
+                        },
+                        speedTestState = speedTestState,
+                        isRunningSpeedTest = isRunningSpeedTest,
+                        onRunSpeedTest = {
+                            if (!isRunningSpeedTest) {
+                                scope.launch {
+                                    isRunningSpeedTest = true
+                                    val result = networkEngine.runSpeedTest { liveSnap ->
+                                        speedTestState = liveSnap
+                                    }
+                                    speedTestState = result
+                                    if (result.phase == SpeedTestPhase.DONE) {
+                                        val updatedPerf = (netPerf ?: NetworkPerfResult(
+                                            activeTransport = result.transportLabel,
+                                            targetEndpoint = "1.1.1.1:443",
+                                            latencyMs = result.pingMs,
+                                            jitterMs = result.jitterMs,
+                                            packetLossPercent = 0.0,
+                                            dnsLookupMs = null,
+                                            httpsHandshakeMs = null,
+                                            downloadMbps = result.downloadMbps,
+                                            uploadMbps = result.uploadMbps,
+                                            estimatedDataUsedKb = (result.dataUsedMb * 1024).roundToInt(),
+                                            dnsServers = emptyList(),
+                                            localInterfaceIps = emptyList(),
+                                            timestampMs = result.timestampMs
+                                        )).copy(
+                                            latencyMs = result.pingMs ?: netPerf?.latencyMs,
+                                            jitterMs = result.jitterMs ?: netPerf?.jitterMs,
+                                            downloadMbps = result.downloadMbps ?: netPerf?.downloadMbps,
+                                            uploadMbps = result.uploadMbps ?: netPerf?.uploadMbps,
+                                            timestampMs = result.timestampMs
+                                        )
+                                        netPerf = updatedPerf
+                                        recommendation = intelligenceEngine.generateRecommendation(cellSnap, wifiSnap, updatedPerf, surveyPoints)
+                                    }
+                                    isRunningSpeedTest = false
+                                }
+                            }
                         },
                         boostReport = boostReport,
                         isBoostingNetwork = isBoostingNetwork,
@@ -1031,6 +1073,9 @@ fun FindBetterSignalGlassView(
     onToggleOscilloscope: () -> Unit,
     onSelectOscilloscopeInterval: (Long) -> Unit,
     onClearOscilloscope: () -> Unit,
+    speedTestState: SpeedTestSnapshot,
+    isRunningSpeedTest: Boolean,
+    onRunSpeedTest: () -> Unit,
     boostReport: NetworkBoostReport?,
     isBoostingNetwork: Boolean,
     onRunNetworkBoost: () -> Unit,
@@ -1080,6 +1125,17 @@ fun FindBetterSignalGlassView(
                 onToggleRunning = onToggleOscilloscope,
                 onSelectInterval = onSelectOscilloscopeInterval,
                 onClearTrace = onClearOscilloscope
+            )
+        }
+
+        // 0A2. Live Network Speed Test (Download & Upload Mbps)
+        item {
+            NetworkSpeedTestCard(
+                snapshot = speedTestState,
+                isRunning = isRunningSpeedTest,
+                cellSnap = cellSnap,
+                wifiSnap = wifiSnap,
+                onRunSpeedTest = onRunSpeedTest
             )
         }
 
