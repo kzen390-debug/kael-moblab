@@ -114,8 +114,9 @@ internal fun WifiPmkidAuditCard(context: Context) {
                                     if (rejectMsg == null) rejectMsg = "WPA3-SAE records are not supported."
                                     continue
                                 }
-                                WifiPmkidAuditor.parseCaptureLine(trimmed)?.let {
-                                    out += ImportedAuditTarget.Pmkid(it)
+                                val pmkidCap = WifiPmkidAuditor.parseCaptureLine(trimmed)
+                                if (pmkidCap != null) {
+                                    out += ImportedAuditTarget.Pmkid(pmkidCap)
                                     continue
                                 }
                                 if (trimmed.startsWith("WPA*02*")) {
