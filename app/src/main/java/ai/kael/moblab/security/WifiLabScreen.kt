@@ -114,6 +114,8 @@ fun WifiLabScreen(wifiSnapshot: WifiSnapshot) {
 
         FieldReconCard(context = context, wifiSnapshot = wifiSnapshot)
 
+        FieldReconCard(context = context, wifiSnapshot = wifiSnapshot)
+
         WifiHardwareDiagnosticsCard(hardwareAssessment)
 
         WifiPmkidAuditCard(context)

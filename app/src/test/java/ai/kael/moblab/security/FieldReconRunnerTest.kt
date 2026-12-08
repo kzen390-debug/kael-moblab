@@ -11,14 +11,8 @@ import java.io.File
 class FieldReconRunnerTest {
 
     private fun sampleAp(ssid: String, bssid: String, rssi: Int, sec: String) = WifiApItem(
-        ssid = ssid,
-        bssid = bssid,
-        rssiDbm = rssi,
-        frequencyMhz = 2437,
-        bandLabel = "2.4 GHz",
-        channelNumber = 6,
-        securitySummary = sec,
-        channelWidthMhz = 20
+        ssid = ssid, bssid = bssid, rssiDbm = rssi, frequencyMhz = 2437,
+        bandLabel = "2.4 GHz", channelNumber = 6, securitySummary = sec, channelWidthMhz = 20
     )
 
     @Test
@@ -72,10 +66,7 @@ class FieldReconRunnerTest {
             host = "192.168.1.1",
             ports = "80",
             timeoutMs = 50L,
-            scanFn = { _, _, _ ->
-                delay(500L)
-                "192.168.1.1 80 open http"
-            }
+            scanFn = { _, _, _ -> delay(500L); "192.168.1.1 80 open http" }
         )
         assertTrue(res is FieldReconOutcome.Unavailable)
         assertEquals(
@@ -117,13 +108,9 @@ class FieldReconRunnerTest {
             )
 
             val finding = SecurityFinding(
-                id = "F-1",
-                title = "Open Port",
-                severity = "MEDIUM",
-                category = "PORT_SCAN",
-                summary = "1 open port(s) on 192.168.1.1",
-                rawOutput = "192.168.1.1 80 open http",
-                timestampMs = 1_700_000_000_000L
+                id = "F-1", title = "Open Port", severity = "MEDIUM",
+                category = "PORT_SCAN", summary = "1 open port(s) on 192.168.1.1",
+                rawOutput = "192.168.1.1 80 open http", timestampMs = 1_700_000_000_000L
             )
             val written = FieldReconRunner.exportReport(dir, "Audit", listOf(finding), nowMs = { 1_700_000_000_000L })
             assertTrue(written is FieldReconOutcome.ReportWritten)

@@ -3,7 +3,6 @@ package ai.kael.moblab.security
 import ai.kael.moblab.model.WifiSnapshot
 import android.content.Context
 import android.content.Intent
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -19,7 +18,6 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -27,7 +25,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -37,9 +34,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
-private val ReconCardBg = Color(0xFF111B2C)
+private val ReconCardColor = Color(0xFF111B2C)
 private val ReconMuted = Color(0xFF9AAAC0)
-private val ReconConsoleBg = Color(0xFF08101C)
 
 @Composable
 internal fun FieldReconCard(
@@ -47,52 +43,43 @@ internal fun FieldReconCard(
     wifiSnapshot: WifiSnapshot
 ) {
     val scope = rememberCoroutineScope()
-    val defaultHost = remember(wifiSnapshot.gatewayIp) {
-        wifiSnapshot.gatewayIp.takeIf { it.isNotBlank() && it != "N/A" } ?: "192.168.1.1"
+    var targetHost by remember(wifiSnapshot.gatewayIp) {
+        mutableStateOf(
+            wifiSnapshot.gatewayIp.takeIf { it.isNotBlank() && it != "N/A" } ?: "192.168.1.1"
+        )
     }
-    var targetHost by remember(defaultHost) { mutableStateOf(defaultHost) }
     var portSpec by remember { mutableStateOf("22,53,80,443,8080,8443") }
     var dnsDomain by remember { mutableStateOf("example.com") }
-    var statusText by remember { mutableStateOf("Ready. Active recon runs bounded unrooted probes.") }
-    var lastOutput by remember { mutableStateOf("") }
-    var lastReport by remember { mutableStateOf<WrittenReport?>(null) }
-    var isRunning by remember { mutableStateOf(false) }
     var activeJob by remember { mutableStateOf<Job?>(null) }
+    var statusText by remember { mutableStateOf("Ready. Select an active recon check below.") }
+    var outputText by remember { mutableStateOf("") }
+    var lastReport by remember { mutableStateOf<WrittenReport?>(null) }
     val findings = remember { mutableStateListOf<SecurityFinding>() }
 
-    DisposableEffect(Unit) {
-        onDispose { activeJob?.cancel() }
-    }
-
-    fun launchRecon(label: String, block: suspend () -> FieldReconOutcome) {
+    fun launchExclusive(label: String, block: suspend () -> FieldReconOutcome) {
         activeJob?.cancel()
-        isRunning = true
-        statusText = "$label…"
+        statusText = "Running $label..."
         activeJob = scope.launch {
             try {
-                when (val outcome = block()) {
+                when (val res = block()) {
                     is FieldReconOutcome.Ok -> {
-                        statusText = "${outcome.finding.severity} • ${outcome.finding.summary}"
-                        lastOutput = outcome.rawOutput
-                        findings.add(outcome.finding)
-                        while (findings.size > FieldReconRunner.MAX_FINDINGS_BUFFER) {
-                            findings.removeAt(0)
-                        }
+                        if (findings.size >= FieldReconRunner.MAX_FINDINGS_BUFFER) findings.removeAt(0)
+                        findings.add(res.finding)
+                        statusText = "${res.finding.category} [${res.finding.severity}]: ${res.finding.summary}"
+                        outputText = res.rawOutput
                     }
                     is FieldReconOutcome.Unavailable -> {
-                        statusText = outcome.uiMessage
-                        lastOutput = outcome.uiMessage
+                        statusText = res.uiMessage
+                        outputText = ""
                     }
                     is FieldReconOutcome.ReportWritten -> {
-                        lastReport = outcome.report
-                        statusText = "Report saved: ${outcome.report.htmlFile.name}"
-                        lastOutput = "JSON: ${outcome.report.jsonFile.name}\nHTML: ${outcome.report.htmlFile.name}"
+                        lastReport = res.report
+                        statusText = "Saved ${res.report.jsonFile.name} and ${res.report.htmlFile.name}"
                     }
                 }
             } catch (_: CancellationException) {
                 statusText = "Stopped."
             } finally {
-                isRunning = false
                 activeJob = null
             }
         }
@@ -101,43 +88,30 @@ internal fun FieldReconCard(
     Card(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(22.dp),
-        colors = CardDefaults.cardColors(containerColor = ReconCardBg)
+        colors = CardDefaults.cardColors(containerColor = ReconCardColor)
     ) {
         Column(
             modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Text(
-                "ACTIVE FIELD RECON & EVIDENCE",
+                "FIELD RECON & EVIDENCE",
                 color = MaterialTheme.colorScheme.primary,
                 fontSize = 11.sp,
                 fontWeight = FontWeight.Bold
             )
             Text(
-                "LAN host sweep, bounded TCP port/TLS banner scan, direct UDP/53 DNS intel, passive Evil-Twin check, and JSON/HTML export.",
-                color = MaterialTheme.colorScheme.onSurface,
+                "Active LAN TCP/TLS banner scan, UDP/53 DNS intel, Evil-Twin detection, and report export.",
+                color = ReconMuted,
                 fontSize = 12.sp
             )
-
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                Button(
-                    onClick = { launchRecon("Sweeping LAN") { FieldReconRunner.runLanSweep(context) } },
-                    enabled = !isRunning,
-                    modifier = Modifier.weight(1f)
-                ) { Text("LAN Sweep", fontSize = 12.sp) }
-                Button(
-                    onClick = { launchRecon("Checking Evil-Twin") { FieldReconRunner.runEvilTwin(wifiSnapshot.nearbyAps) } },
-                    enabled = !isRunning,
-                    modifier = Modifier.weight(1f)
-                ) { Text("Evil-Twin", fontSize = 12.sp) }
-            }
 
             OutlinedTextField(
                 value = targetHost,
                 onValueChange = { targetHost = it },
                 modifier = Modifier.fillMaxWidth(),
                 singleLine = true,
-                label = { Text("Target IPv4 host") }
+                label = { Text("Target LAN IPv4 host") }
             )
             OutlinedTextField(
                 value = portSpec,
@@ -146,83 +120,82 @@ internal fun FieldReconCard(
                 singleLine = true,
                 label = { Text("Ports (e.g. 22,80,443,8000-8080)") }
             )
-            Button(
-                onClick = { launchRecon("Scanning ports") { FieldReconRunner.runPortScan(targetHost, portSpec) } },
-                enabled = !isRunning,
-                modifier = Modifier.fillMaxWidth()
-            ) { Text("Run TCP Port + Banner Scan") }
-
             OutlinedTextField(
                 value = dnsDomain,
                 onValueChange = { dnsDomain = it },
                 modifier = Modifier.fillMaxWidth(),
                 singleLine = true,
-                label = { Text("DNS domain (UDP/53 resolver intel)") }
+                label = { Text("Domain for UDP/53 DNS intel") }
             )
-            Button(
-                onClick = { launchRecon("Querying DNS") { FieldReconRunner.runDnsIntel(context, dnsDomain) } },
-                enabled = !isRunning,
-                modifier = Modifier.fillMaxWidth()
-            ) { Text("Run DNS Intel") }
 
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = { launchExclusive("LAN sweep") { FieldReconRunner.runLanSweep(context) } },
+                    enabled = activeJob == null,
+                    modifier = Modifier.weight(1f)
+                ) { Text("LAN Sweep") }
+                Button(
+                    onClick = { launchExclusive("Port scan") { FieldReconRunner.runPortScan(targetHost, portSpec) } },
+                    enabled = activeJob == null,
+                    modifier = Modifier.weight(1f)
+                ) { Text("Port Scan") }
+            }
+
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = { launchExclusive("DNS intel") { FieldReconRunner.runDnsIntel(context, dnsDomain) } },
+                    enabled = activeJob == null,
+                    modifier = Modifier.weight(1f)
+                ) { Text("DNS Intel") }
+                Button(
+                    onClick = { launchExclusive("Evil-Twin") { FieldReconRunner.runEvilTwin(wifiSnapshot.nearbyAps) } },
+                    enabled = activeJob == null,
+                    modifier = Modifier.weight(1f)
+                ) { Text("Evil-Twin") }
+            }
+
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(
                     onClick = {
-                        launchRecon("Exporting report") {
-                            FieldReconRunner.exportReport(
-                                filesDir = context.filesDir,
-                                title = "KAEL MobLab Field Recon",
-                                findings = findings.toList()
-                            )
+                        launchExclusive("Report export") {
+                            FieldReconRunner.exportReport(context.filesDir, "KAEL Field Recon", findings.toList())
                         }
                     },
-                    enabled = !isRunning,
+                    enabled = activeJob == null && findings.isNotEmpty(),
                     modifier = Modifier.weight(1f)
-                ) { Text("Export (${findings.size})", fontSize = 12.sp) }
-
-                if (isRunning) {
-                    TextButton(onClick = { activeJob?.cancel() }) {
-                        Text("Stop")
-                    }
-                } else if (lastReport != null) {
-                    TextButton(onClick = {
-                        lastReport?.let { rep ->
-                            runCatching {
-                                val intent = ReportWriter.buildShareIntent(context, rep.htmlFile)
-                                context.startActivity(Intent.createChooser(intent, "Share KAEL Report"))
-                            }
-                        }
-                    }) {
-                        Text("Share HTML")
-                    }
+                ) { Text("Export Report (${findings.size})") }
+                if (activeJob != null) {
+                    TextButton(onClick = { activeJob?.cancel() }) { Text("Stop") }
                 }
             }
 
-            if (isRunning) {
+            if (activeJob != null) {
                 LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
             }
 
-            Text(statusText, color = MaterialTheme.colorScheme.primary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+            Text(statusText, color = MaterialTheme.colorScheme.onSurface, fontSize = 12.sp)
 
-            if (lastOutput.isNotBlank()) {
+            if (outputText.isNotBlank()) {
                 Text(
-                    text = lastOutput,
-                    color = Color(0xFFE2E8F0),
+                    text = outputText,
+                    color = ReconMuted,
                     fontSize = 11.sp,
-                    fontFamily = FontFamily.Monospace,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(ReconConsoleBg)
-                        .padding(10.dp)
+                    fontFamily = FontFamily.Monospace
                 )
             }
 
-            Text(
-                "Unrooted limits: TCP connect only (max 4,096 ports, 32 concurrent), UDP/53 via active LinkProperties resolver. Client isolation may hide LAN peers.",
-                color = ReconMuted,
-                fontSize = 11.sp
-            )
+            lastReport?.let { rep ->
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TextButton(onClick = {
+                        val intent = ReportWriter.buildShareIntent(context, rep.htmlFile)
+                        runCatching { context.startActivity(Intent.createChooser(intent, "Share HTML Report")) }
+                    }) { Text("Share HTML") }
+                    TextButton(onClick = {
+                        val intent = ReportWriter.buildShareIntent(context, rep.jsonFile)
+                        runCatching { context.startActivity(Intent.createChooser(intent, "Share JSON Report")) }
+                    }) { Text("Share JSON") }
+                }
+            }
         }
     }
 }

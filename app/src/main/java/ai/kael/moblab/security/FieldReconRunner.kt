@@ -44,9 +44,7 @@ object FieldReconRunner {
     const val MAX_FINDINGS_BUFFER: Int = 50
     const val MAX_OUTPUT_CHARS: Int = 16_384
 
-    private val IPV4_RE = Regex(
-        "^(?:(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)\\.){3}(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)$"
-    )
+    private val IPV4_RE = Regex("""^(?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}$""")
 
     suspend fun runLanSweep(
         context: Context,
@@ -55,52 +53,42 @@ object FieldReconRunner {
         sweepFn: suspend (Context, Int) -> String = LanRecon::sweepHosts,
         nowMs: () -> Long = System::currentTimeMillis
     ): FieldReconOutcome = withContext(Dispatchers.IO) {
-        val raw = try {
-            withTimeoutOrNull(timeoutMs) {
-                sweepFn(context, limit.coerceIn(1, MAX_SWEEP_HOSTS))
-            }
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (t: Throwable) {
-            return@withContext FieldReconOutcome.Unavailable(
-                FieldReconAction.LAN_SWEEP,
-                "Unavailable: LAN sweep failed (${t.message ?: "unknown error"})."
-            )
-        }
+        val raw = withTimeoutOrNull(timeoutMs) {
+            sweepFn(context, limit.coerceIn(1, MAX_SWEEP_HOSTS))
+        } ?: return@withContext FieldReconOutcome.Unavailable(
+            FieldReconAction.LAN_SWEEP,
+            "Unavailable: LAN sweep timed out after ${timeoutMs}ms."
+        )
 
-        if (raw == null || raw.startsWith("TIMEOUT")) {
-            return@withContext FieldReconOutcome.Unavailable(
+        when {
+            raw.startsWith("TIMEOUT") -> FieldReconOutcome.Unavailable(
                 FieldReconAction.LAN_SWEEP,
                 "Unavailable: LAN sweep timed out after ${timeoutMs}ms."
             )
-        }
-        val trimmed = raw.trim()
-        if (trimmed == "no hosts; neighbour table empty and no gateway") {
-            return@withContext FieldReconOutcome.Unavailable(
+            raw.startsWith("no hosts;") -> FieldReconOutcome.Unavailable(
                 FieldReconAction.LAN_SWEEP,
                 "Unavailable: neighbour table empty and no active gateway."
             )
-        }
-        if (trimmed == "neighbour table populated but no host answered") {
-            return@withContext FieldReconOutcome.Unavailable(
+            raw.startsWith("neighbour table populated") -> FieldReconOutcome.Unavailable(
                 FieldReconAction.LAN_SWEEP,
                 "Unavailable: no LAN host answered (AP client isolation may be enabled)."
             )
+            else -> {
+                val capped = raw.take(MAX_OUTPUT_CHARS)
+                val count = capped.lines().count { it.isNotBlank() }
+                val ts = nowMs()
+                val finding = SecurityFinding(
+                    id = "LAN-$ts",
+                    title = "LAN Host Sweep",
+                    severity = "INFO",
+                    category = "LAN_SWEEP",
+                    summary = "$count host(s) responded",
+                    rawOutput = capped,
+                    timestampMs = ts
+                )
+                FieldReconOutcome.Ok(FieldReconAction.LAN_SWEEP, capped, finding)
+            }
         }
-
-        val bounded = trimmed.take(MAX_OUTPUT_CHARS)
-        val count = bounded.lines().count { it.isNotBlank() }
-        val ts = nowMs()
-        val finding = SecurityFinding(
-            id = "LAN-$ts",
-            title = "LAN Host Sweep",
-            severity = "INFO",
-            category = "LAN_SWEEP",
-            summary = "$count host(s) responded",
-            rawOutput = bounded,
-            timestampMs = ts
-        )
-        FieldReconOutcome.Ok(FieldReconAction.LAN_SWEEP, bounded, finding)
     }
 
     suspend fun runPortScan(
@@ -117,47 +105,38 @@ object FieldReconRunner {
                 "Unavailable: enter a valid IPv4 host."
             )
         }
+        val raw = withTimeoutOrNull(timeoutMs) {
+            scanFn(cleanHost, ports, timeoutMs)
+        } ?: return@withContext FieldReconOutcome.Unavailable(
+            FieldReconAction.PORT_SCAN,
+            "Unavailable: port scan timed out after ${timeoutMs}ms."
+        )
 
-        val raw = try {
-            withTimeoutOrNull(timeoutMs) {
-                scanFn(cleanHost, ports, timeoutMs)
-            }
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (t: Throwable) {
-            return@withContext FieldReconOutcome.Unavailable(
-                FieldReconAction.PORT_SCAN,
-                "Unavailable: port scan failed (${t.message ?: "unknown error"})."
-            )
-        }
-
-        if (raw == null || raw.startsWith("TIMEOUT")) {
-            return@withContext FieldReconOutcome.Unavailable(
+        when {
+            raw.startsWith("TIMEOUT") -> FieldReconOutcome.Unavailable(
                 FieldReconAction.PORT_SCAN,
                 "Unavailable: port scan timed out after ${timeoutMs}ms."
             )
-        }
-        val trimmed = raw.trim()
-        if (trimmed == "no valid ports in spec") {
-            return@withContext FieldReconOutcome.Unavailable(
+            raw == "no valid ports in spec" -> FieldReconOutcome.Unavailable(
                 FieldReconAction.PORT_SCAN,
                 "Unavailable: no valid ports in specification."
             )
+            else -> {
+                val capped = raw.take(MAX_OUTPUT_CHARS)
+                val openCount = if (capped == "no open ports") 0 else capped.lines().count { " open " in it }
+                val ts = nowMs()
+                val finding = SecurityFinding(
+                    id = "PORT-$ts",
+                    title = "TCP Port Scan ($cleanHost)",
+                    severity = if (openCount > 0) "MEDIUM" else "INFO",
+                    category = "PORT_SCAN",
+                    summary = "$openCount open port(s) on $cleanHost",
+                    rawOutput = capped,
+                    timestampMs = ts
+                )
+                FieldReconOutcome.Ok(FieldReconAction.PORT_SCAN, capped, finding)
+            }
         }
-
-        val bounded = trimmed.take(MAX_OUTPUT_CHARS)
-        val openCount = if (bounded == "no open ports") 0 else bounded.lines().count { it.contains(" open ") }
-        val ts = nowMs()
-        val finding = SecurityFinding(
-            id = "PORT-$ts",
-            title = "TCP Port & Banner Scan ($cleanHost)",
-            severity = if (openCount > 0) "MEDIUM" else "INFO",
-            category = "PORT_SCAN",
-            summary = "$openCount open port(s) on $cleanHost",
-            rawOutput = bounded,
-            timestampMs = ts
-        )
-        FieldReconOutcome.Ok(FieldReconAction.PORT_SCAN, bounded, finding)
     }
 
     suspend fun runDnsIntel(
@@ -169,45 +148,37 @@ object FieldReconRunner {
         nowMs: () -> Long = System::currentTimeMillis
     ): FieldReconOutcome = withContext(Dispatchers.IO) {
         val cleanDomain = domain.trim().trimEnd('.')
-        val raw = try {
-            withTimeoutOrNull(timeoutMs) {
-                inspectFn(context, cleanDomain, resolverOverride)
-            }
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (t: Throwable) {
-            return@withContext FieldReconOutcome.Unavailable(
-                FieldReconAction.DNS_INTEL,
-                "Unavailable: DNS query failed (${t.message ?: "unknown error"})."
-            )
-        }
+        val raw = withTimeoutOrNull(timeoutMs) {
+            inspectFn(context, cleanDomain, resolverOverride)
+        } ?: return@withContext FieldReconOutcome.Unavailable(
+            FieldReconAction.DNS_INTEL,
+            "Unavailable: DNS query timed out after ${timeoutMs}ms."
+        )
 
-        if (raw == null || raw.startsWith("TIMEOUT")) {
-            return@withContext FieldReconOutcome.Unavailable(
+        when {
+            raw.startsWith("TIMEOUT") -> FieldReconOutcome.Unavailable(
                 FieldReconAction.DNS_INTEL,
                 "Unavailable: DNS query timed out after ${timeoutMs}ms."
             )
-        }
-        val trimmed = raw.trim()
-        if (trimmed.startsWith("unavailable:", ignoreCase = true) || trimmed.startsWith("error:", ignoreCase = true)) {
-            return@withContext FieldReconOutcome.Unavailable(
+            raw.startsWith("unavailable:") || raw.startsWith("error:") -> FieldReconOutcome.Unavailable(
                 FieldReconAction.DNS_INTEL,
-                "Unavailable: $trimmed"
+                "Unavailable: $raw"
             )
+            else -> {
+                val capped = raw.take(MAX_OUTPUT_CHARS)
+                val ts = nowMs()
+                val finding = SecurityFinding(
+                    id = "DNS-$ts",
+                    title = "DNS Intel ($cleanDomain)",
+                    severity = if ("wildcard=true" in capped) "MEDIUM" else "INFO",
+                    category = "DNS_INTEL",
+                    summary = "DNS intel for $cleanDomain",
+                    rawOutput = capped,
+                    timestampMs = ts
+                )
+                FieldReconOutcome.Ok(FieldReconAction.DNS_INTEL, capped, finding)
+            }
         }
-
-        val bounded = trimmed.take(MAX_OUTPUT_CHARS)
-        val ts = nowMs()
-        val finding = SecurityFinding(
-            id = "DNS-$ts",
-            title = "DNS Resolver Intel ($cleanDomain)",
-            severity = if ("wildcard=true" in bounded) "MEDIUM" else "INFO",
-            category = "DNS_INTEL",
-            summary = "DNS intel for $cleanDomain",
-            rawOutput = bounded,
-            timestampMs = ts
-        )
-        FieldReconOutcome.Ok(FieldReconAction.DNS_INTEL, bounded, finding)
     }
 
     suspend fun runEvilTwin(
@@ -222,15 +193,14 @@ object FieldReconRunner {
                 "Unavailable: no nearby Wi-Fi scan results available. Run Scan nearby Wi-Fi first."
             )
         }
-
         val alerts = analyzeFn(nearbyAps, baselines)
         val raw = EvilTwinDetector.formatCompact(alerts).take(MAX_OUTPUT_CHARS)
-        val severity = alerts.maxByOrNull { it.score }?.severity?.name ?: "INFO"
+        val topSeverity = alerts.maxByOrNull { it.score }?.severity?.name ?: "INFO"
         val ts = nowMs()
         val finding = SecurityFinding(
-            id = "EVIL-$ts",
-            title = "Evil-Twin Anomaly Check",
-            severity = severity,
+            id = "ET-$ts",
+            title = "Evil-Twin Analysis",
+            severity = topSeverity,
             category = "EVIL_TWIN",
             summary = "${alerts.size} evil-twin alert(s)",
             rawOutput = raw,
@@ -253,13 +223,12 @@ object FieldReconRunner {
                 "Unavailable: run at least one recon check before exporting a report."
             )
         }
-
         try {
             val written = withTimeoutOrNull(timeoutMs) {
                 writeFn(filesDir, title, findings.takeLast(MAX_FINDINGS_BUFFER), nowMs())
             } ?: return@withContext FieldReconOutcome.Unavailable(
                 FieldReconAction.EXPORT_REPORT,
-                "Unavailable: failed to write report (timed out after ${timeoutMs}ms)."
+                "Unavailable: failed to write report (timeout after ${timeoutMs}ms)."
             )
             FieldReconOutcome.ReportWritten(written)
         } catch (ce: CancellationException) {
