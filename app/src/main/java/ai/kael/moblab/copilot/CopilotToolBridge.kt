@@ -18,7 +18,7 @@ data class ToolCall(val name: String, val args: Map<String, String>)
 object CopilotToolBridge {
 
     private val CALL_RE = Regex("^([a-zA-Z0-9_]+)\\((.*)\\)$", RegexOption.DOT_MATCHES_ALL)
-    private val ARG_RE = Regex("""([a-zA-Z0-9_]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^,]+))""")
+    private val ARG_RE = Regex("""([a-zA-Z0-9_]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|(.+?))(?=(?:\s*,\s*[a-zA-Z0-9_]+\s*=)|$)""")
 
     @Volatile
     private var lastEvidence: String = "No tool evidence collected yet."
