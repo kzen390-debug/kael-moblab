@@ -118,6 +118,9 @@ object WifiPmkidAuditor {
 
     private val PMK_NAME_PREFIX = "PMK Name".toByteArray(StandardCharsets.US_ASCII)
     private val PRF_LABEL = "Pairwise key expansion".toByteArray(StandardCharsets.US_ASCII) + 0x00
+    private val pbkdf2Factory = ThreadLocal.withInitial {
+        runCatching { SecretKeyFactory.getInstance("PBKDF2WithHmacSHA1") }.getOrNull()
+    }
 
     fun isWpa3Sae(line: String): Boolean {
         val u = line.trim().uppercase()
@@ -407,7 +410,7 @@ object WifiPmkidAuditor {
             val jca = runCatching {
                 val spec = PBEKeySpec(passphrase.toCharArray(), salt, iterations, keyLength * 8)
                 try {
-                    SecretKeyFactory.getInstance("PBKDF2WithHmacSHA1").generateSecret(spec).encoded
+                    pbkdf2Factory.get()?.generateSecret(spec)?.encoded
                 } finally {
                     spec.clearPassword()
                 }
