@@ -6,7 +6,9 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
 import android.net.VpnService
+import java.net.InetSocketAddress
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -177,6 +179,23 @@ class KaelVpnPacketService : VpnService() {
                     tunOutput = tunOutput
                 )
             }
+        } else if (protocolNum == 6 && dstPort == 443 && length > ihl + 20) {
+            val tcpHeaderLen = ((buf[ihl + 12].toInt() ushr 4) and 0x0F) * 4
+            val payloadOffset = ihl + tcpHeaderLen
+            if (length > payloadOffset + 43) {
+                tlsSni = Sniffer.parseTlsSni(buf, payloadOffset, length)
+            }
+        }
+        val cm = getSystemService(ConnectivityManager::class.java)
+        if (srcPort > 0 && dstPort > 0) {
+            runCatching {
+                Sniffer.resolveOwnerUid(
+                    cm = cm,
+                    protocol = protocolNum,
+                    local = InetSocketAddress(InetAddress.getByAddress(srcIpBytes), srcPort),
+                    remote = InetSocketAddress(InetAddress.getByAddress(dstIpBytes), dstPort)
+                )
+            }
         }
 
         val record = PacketFlowRecord(
@@ -310,17 +329,7 @@ class KaelVpnPacketService : VpnService() {
         return parts.takeIf { it.isNotEmpty() }?.joinToString(".")
     }
 
-    private fun extractTlsSni(buf: ByteArray, offset: Int, totalLen: Int): String? {
-        if (buf[offset].toInt() != 0x16) return null
-        if (offset + 5 >= totalLen || buf[offset + 5].toInt() != 0x01) return null
-        return try {
-            val ascii = String(buf, offset, (totalLen - offset).coerceAtMost(512), Charsets.ISO_8859_1)
-            val regex = Regex("[a-zA-Z0-9-]+(\\.[a-zA-Z0-9-]+)+")
-            regex.find(ascii)?.value
-        } catch (_: Exception) {
-            null
-        }
-    }
+
 
     companion object {
         const val ACTION_START = "ai.kael.moblab.VPN_START"

@@ -1,6 +1,12 @@
 package ai.kael.moblab.copilot
 
+import ai.kael.moblab.security.CapabilityTier
 import ai.kael.moblab.security.RootStatus
+
+enum class ToolCategory {
+    READ,
+    MUTATE
+}
 
 data class CopilotToolParam(
     val name: String,
@@ -13,6 +19,8 @@ data class CopilotToolSpec(
     val name: String,
     val description: String,
     val requiresRootBinary: String? = null,
+    val category: ToolCategory = ToolCategory.READ,
+    val minTier: CapabilityTier = CapabilityTier.T0,
     val params: List<CopilotToolParam> = emptyList()
 )
 
@@ -70,9 +78,24 @@ object CopilotTools {
             )
         ),
         CopilotToolSpec(
+            name = "list_clients",
+            description = "List observed LAN and hotspot clients from NeighbourTable."
+        ),
+        CopilotToolSpec(
+            name = "set_vpn_mode",
+            description = "Toggle local VPN diagnostic routing mode (narrow DNS vs full-tunnel allowlist).",
+            category = ToolCategory.MUTATE,
+            minTier = CapabilityTier.T1,
+            params = listOf(
+                CopilotToolParam("mode", "string", "narrow or full")
+            )
+        ),
+        CopilotToolSpec(
             name = "capture_pcap",
             description = "Capture bounded raw packets via root tcpdump on the active interface.",
             requiresRootBinary = "tcpdump",
+            category = ToolCategory.MUTATE,
+            minTier = CapabilityTier.T1,
             params = listOf(
                 CopilotToolParam("seconds", "string", "Capture duration (1..120)", required = false)
             )
@@ -91,5 +114,10 @@ object CopilotTools {
             is RootStatus.RootedPartial -> req in rootStatus.availableBinaries
             is RootStatus.RootedReady -> req in rootStatus.availableBinaries
         }
+    }
+
+    /** Excludes MUTATE tools from schema whenever the live [CapabilityTier] is below [CopilotToolSpec.minTier]. */
+    fun availableForTier(tier: CapabilityTier): List<CopilotToolSpec> = ALL.filter { spec ->
+        spec.category == ToolCategory.READ || tier.ordinal >= spec.minTier.ordinal
     }
 }

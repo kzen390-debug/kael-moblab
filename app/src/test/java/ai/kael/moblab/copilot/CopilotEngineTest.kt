@@ -72,4 +72,16 @@ class CopilotEngineTest {
         )
         assertTrue(fallback.any { it.role == "tool" && "ran scan_lan" in it.text })
     }
+
+    @Test
+    fun excludesMutateToolsBelowRequiredCapabilityTier() {
+        val t0Names = CopilotTools.availableForTier(ai.kael.moblab.security.CapabilityTier.T0).map { it.name }
+        assertTrue("scan_lan" in t0Names)
+        assertTrue("set_vpn_mode" !in t0Names)
+        assertTrue("capture_pcap" !in t0Names)
+
+        val t1Names = CopilotTools.availableForTier(ai.kael.moblab.security.CapabilityTier.T1).map { it.name }
+        assertTrue("set_vpn_mode" in t1Names)
+        assertTrue("capture_pcap" in t1Names)
+    }
 }
