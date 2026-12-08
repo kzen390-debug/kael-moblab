@@ -40,3 +40,26 @@ GitHub Actions (`.github/workflows/build-apk.yml`) automatically compiles `app-d
 ## Wi-Fi Hardware Compatibility
 
 WiFiLab reports the detected SoC family, whether the documented AmWF Qualcomm built-in path matches the device family, USB-host availability, connected USB-device count, and whether monitor-mode/raw-capture support remains unverified. USB enumeration is not treated as proof of a compatible Wi-Fi adapter or driver.
+
+
+---
+
+## Capability Matrix
+
+| Capability | Unrooted (Stock Android) | Rooted (`su` + `iw`/`tcpdump`) | Unavailable / Not Implemented |
+|---|---|---|---|
+| **LAN Host Sweep & Active TCP Port / Banner Scan** (`LanRecon.kt`, `NeighbourTable.kt`) | Supported (`/proc/net/arp` + `ip neigh` fallback + bounded TCP connect/HTTP/TLS banner grab, max 4,096 ports) | Supported | ICMP echo sweep (blocked unrooted); AP client-isolated peers legitimately return 0 hosts |
+| **DNS Resolver Intelligence** (`DnsIntel.kt`) | Supported (UDP/53 A/AAAA/CNAME/MX/TXT, wildcard probe, DNSSEC `AD` bit, RTT) | Supported | Raw UDP/53 inspection when Private DNS (DoT) or full-tunnel VPN overrides system resolver |
+| **Evil-Twin / Rogue AP Detection** (`EvilTwinDetector.kt`) | Supported (OUI mismatch, security downgrade vs. baseline, stronger-RSSI new BSSID) | Supported | Passive 802.11 management-frame fingerprinting without monitor mode |
+| **Offline WPA2 PMKID (`WPA*01`) & EAPOL (`WPA*02`) Auditing** (`WifiPmkidAuditor.kt`) | Supported (JCA `PBKDF2WithHmacSHA1` + Kotlin fallback, PRF-512, KDV 1 & 2, 100k cap on `Dispatchers.Default`) | Supported | **WPA3-SAE** (explicitly rejected), KDV 3 (AES-128-CMAC), zeroed M4 nonces (`0x01`/`0x05`), `WPA*04` (deferred) |
+| **JSON + HTML Evidence Reports** (`ReportWriter.kt`) | Supported (`filesDir/reports/` + `FileProvider` share; excluded from cloud backup) | Supported | — |
+| **Unthrottled 802.11 Scan (`iw dev <if> scan`)** (`RootCapabilityProbe.kt`) | Degrades to Android `WifiManager` | Supported (surfaces `EBUSY` if associated) | Missing `iw` binary reports `RootedPartial` |
+| **Raw Packet Capture (`tcpdump -i <if> -w`)** (`RootCapabilityProbe.kt`) | Degrades to local `VpnService` L3 flow inspector | Supported (bounded duration, `SIGINT`, `umask 022`, pcap/pcapng magic check) | Missing `tcpdump` binary reports `RootedPartial` (distinct from `Unrooted`) |
+| **On-Device Field Copilot** (`copilot/`) | Supported via deterministic keyword router fallback when Gemini Nano is unavailable | Supported (tools dynamically gated by `RootStatus` and `LinkProperties.interfaceName`) | On-device Gemini Nano inference on devices without AICore / ML Kit GenAI Prompt |
+| **802.11 Deauthentication (`iw`/`nexmon`)** | Unavailable | **Tier 3 — Unimplemented** (`RootExecResult.Unimplemented`) | Not implemented in this build |
+
+## What This Cannot Do
+- **No live Wi-Fi password cracking or WPA3-SAE auditing:** `WifiPmkidAuditor` operates strictly offline on user-supplied Hashcat 22000 `WPA*01`/`WPA*02` captures and explicitly rejects WPA3-SAE.
+- **No 802.11 monitor-mode injection or deauthentication:** Deauthentication is explicitly stubbed as Tier 3 Unimplemented.
+- **No bypass of AP client isolation or Android SELinux:** When client isolation is enabled on an AP, `LanRecon.sweepHosts` legitimately finds zero reachable peers.
+- **No fabricated telemetry:** Unavailable hardware metrics, missing root binaries (`tcpdump`/`iw`), or absent on-device AI models report explicit unavailable/partial states rather than placeholder numbers.
