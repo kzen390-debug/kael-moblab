@@ -236,7 +236,7 @@ fun KaelGlassRoot(
                     copyUriToStagingFile(context, uri)
                 }
                 if (staged != null) {
-                    fileServerActive = true
+                    fileServerActive = hotspotMonitor.isFileServerRunning.get()
                     hotspotMonitor.sendFileToWifiDevice(
                         scope = scope,
                         targetIp = selectedTargetIpForFile,
@@ -292,7 +292,7 @@ fun KaelGlassRoot(
         }
         permLauncher.launch(perms.toTypedArray())
 
-        hotspotMonitor.startLanFileServer(scope, 8080)
+        // LAN file server is opt-in only; do not bind 0.0.0.0:8080 on launch
         // Automatically check GitHub Releases for a newer KAEL MobLab APK
         isCheckingUpdate = true
         val latestRel = KaelAppUpdater.checkForUpdate()
@@ -342,9 +342,6 @@ fun KaelGlassRoot(
     LaunchedEffect(Unit) {
         while (true) {
             delay(3000)
-            if (!hotspotMonitor.isFileServerRunning.get()) {
-                hotspotMonitor.startLanFileServer(scope, 8080)
-            }
             cellSnap = cellularCollector.collectSnapshot()
             wifiSnap = wifiCollector.collectSnapshot(false)
             bleDevices = bleCollector.getDiscoveredDevices()
@@ -2910,27 +2907,26 @@ private fun saveSurveyReportToFile(
     rec: RecommendationReport,
     points: List<SurveyPoint>
 ): File {
-    val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-    val file = File(context.getExternalFilesDir(null) ?: context.filesDir, "kael_survey_$ts.json")
-    val json = buildString {
-        append("{\n")
-        append("  \"product\": \"KAEL MobLab\",\n")
-        append("  \"timestampMs\": ${System.currentTimeMillis()},\n")
-        append("  \"bestMeasuredConnection\": \"${rec.bestMeasuredConnection.replace("\"", "'")}\",\n")
-        append("  \"mostStableLocation\": \"${rec.mostStableLocation}\",\n")
-        append("  \"reasoning\": \"${rec.primaryReasoning.replace("\"", "'")}\",\n")
-        append("  \"cellularOperator\": \"${cell.activeOperator}\",\n")
-        append("  \"cellularTech\": \"${cell.networkTypeLabel}\",\n")
-        append("  \"cellularRsrpDbm\": ${cell.primaryRsrpDbm ?: "null"},\n")
-        append("  \"wifiSsid\": \"${wifi.currentSsid.replace("\"", "'")}\",\n")
-        append("  \"wifiRssiDbm\": ${wifi.rssiDbm ?: "null"},\n")
-        append("  \"latencyMs\": ${perf?.latencyMs ?: "null"},\n")
-        append("  \"packetLossPercent\": ${perf?.packetLossPercent ?: 0.0},\n")
-        append("  \"surveyPointsCount\": ${points.size}\n")
-        append("}\n")
-    }
-    file.writeText(json)
-    return file
+    val summary = "Best=${rec.bestMeasuredConnection} | Loc=${rec.mostStableLocation} | Cell=${cell.activeOperator} ${cell.networkTypeLabel} (${cell.primaryRsrpDbm ?: "N/A"} dBm) | WiFi=${wifi.currentSsid} (${wifi.rssiDbm ?: "N/A"} dBm)"
+    val raw = buildString {
+        appendLine("reasoning=${rec.primaryReasoning}")
+        appendLine("latencyMs=${perf?.latencyMs ?: "null"}")
+        appendLine("packetLossPercent=${perf?.packetLossPercent ?: 0.0}")
+        appendLine("surveyPointsCount=${points.size}")
+    }.trimEnd()
+    val finding = ai.kael.moblab.security.SecurityFinding(
+        id = "SURVEY-${System.currentTimeMillis()}",
+        title = "Signal & Network Survey",
+        severity = "INFO",
+        category = "SURVEY",
+        summary = summary,
+        rawOutput = raw
+    )
+    return ai.kael.moblab.security.ReportWriter.writeReport(
+        filesDir = context.filesDir,
+        title = "KAEL MobLab Signal Survey",
+        findings = listOf(finding)
+    ).jsonFile
 }
 
 

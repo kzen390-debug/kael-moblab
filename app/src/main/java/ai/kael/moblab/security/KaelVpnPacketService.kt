@@ -177,12 +177,6 @@ class KaelVpnPacketService : VpnService() {
                     tunOutput = tunOutput
                 )
             }
-        } else if (protocolNum == 6 && dstPort == 443 && length > ihl + 20) {
-            val tcpHeaderLen = ((buf[ihl + 12].toInt() ushr 4) and 0x0F) * 4
-            val payloadOffset = ihl + tcpHeaderLen
-            if (length > payloadOffset + 43) {
-                tlsSni = extractTlsSni(buf, payloadOffset, length)
-            }
         }
 
         val record = PacketFlowRecord(
