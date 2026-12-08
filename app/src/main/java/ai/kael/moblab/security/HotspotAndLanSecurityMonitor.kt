@@ -107,55 +107,21 @@ class HotspotAndLanSecurityMonitor(private val context: Context? = null) {
     suspend fun scanHotspotAndSubnetClients(): List<HotspotClientRecord> = withContext(Dispatchers.IO) {
         val clients = linkedMapOf<String, HotspotClientRecord>()
 
-        try {
-            val proc = Runtime.getRuntime().exec(arrayOf("ip", "neigh"))
-            BufferedReader(InputStreamReader(proc.inputStream)).use { reader ->
-                reader.lineSequence().forEach { line ->
-                    val parts = line.trim().split(Regex("\\s+"))
-                    if (parts.size >= 4 && parts[0].contains(".")) {
-                        val ip = parts[0]
-                        val devIdx = parts.indexOf("dev")
-                        val lladdrIdx = parts.indexOf("lladdr")
-                        val iface = if (devIdx >= 0 && devIdx + 1 < parts.size) parts[devIdx + 1] else "wlan0"
-                        val mac = if (lladdrIdx >= 0 && lladdrIdx + 1 < parts.size) parts[lladdrIdx + 1].uppercase() else "Hidden by Android OS"
-                        val state = parts.lastOrNull() ?: "ACTIVE"
-                        val isHotspot = iface.startsWith("ap") || iface.startsWith("softap") || iface.startsWith("wlan1") || iface.startsWith("rndis")
-                        clients[ip] = HotspotClientRecord(
-                            ipAddress = ip,
-                            macAddress = mac,
-                            interfaceName = iface,
-                            reachabilityState = state,
-                            rttMs = null,
-                            observedTrafficNote = if (isHotspot) "Connected to your Phone Hotspot ($iface)" else "Wi-Fi Network Device ($iface)"
-                        )
-                    }
-                }
-            }
-        } catch (_: Exception) {}
-
-        try {
-            val arpFile = File("/proc/net/arp")
-            if (arpFile.exists() && arpFile.canRead()) {
-                arpFile.readLines().drop(1).forEach { line ->
-                    val cols = line.trim().split(Regex("\\s+"))
-                    if (cols.size >= 6) {
-                        val ip = cols[0]
-                        val mac = cols[3].uppercase()
-                        val iface = cols[5]
-                        if (ip !in clients && mac != "00:00:00:00:00:00") {
-                            clients[ip] = HotspotClientRecord(
-                                ipAddress = ip,
-                                macAddress = mac,
-                                interfaceName = iface,
-                                reachabilityState = "ACTIVE",
-                                rttMs = null,
-                                observedTrafficNote = "Wi-Fi / Hotspot Device ($iface)"
-                            )
-                        }
-                    }
-                }
-            }
-        } catch (_: Exception) {}
+        val neighbours = NeighbourTable.snapshot(limit = 254)
+        for (n in neighbours) {
+            val isHotspot = n.interfaceName.startsWith("ap") ||
+                n.interfaceName.startsWith("softap") ||
+                n.interfaceName.startsWith("wlan1") ||
+                n.interfaceName.startsWith("rndis")
+            clients[n.ip] = HotspotClientRecord(
+                ipAddress = n.ip,
+                macAddress = n.mac?.uppercase() ?: "Hidden by Android OS",
+                interfaceName = n.interfaceName,
+                reachabilityState = n.state,
+                rttMs = null,
+                observedTrafficNote = if (isHotspot) "Connected to your Phone Hotspot (${n.interfaceName})" else "Wi-Fi Network Device (${n.interfaceName})"
+            )
+        }
 
         val localSubnets = findActiveIPv4Subnets()
         val semaphore = Semaphore(48)
