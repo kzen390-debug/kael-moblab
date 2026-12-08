@@ -75,4 +75,19 @@ class WifiSecurityAuditorTest {
             result.findings.first { it.title == "Encryption" }.status
         )
     }
+
+    @Test
+    fun detectsWpa2Wpa3TransitionModeAndWpsFlag() {
+        val result = WifiSecurityAuditor.audit(
+            targetSsid = "CorpRouter",
+            observedSecurity = "[WPA2-PSK-CCMP][WPA3-SAE-CCMP][WPS]",
+            permissionConfirmed = true
+        )
+        val enc = result.findings.first { it.title == "Encryption" }
+        val wps = result.findings.first { it.title == "WPS configuration" }
+        assertEquals(WifiAuditStatus.REVIEW, enc.status)
+        assertTrue(enc.detail.contains("Transition"))
+        assertEquals(WifiAuditStatus.REVIEW, wps.status)
+        assertTrue(wps.detail.contains("WPS"))
+    }
 }

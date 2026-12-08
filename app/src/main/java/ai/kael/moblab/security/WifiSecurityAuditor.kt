@@ -20,11 +20,6 @@ data class WifiSecurityAuditResult(
     val summary: String
 )
 
-/**
- * Evaluates only user-entered, observable Wi-Fi security information.
- * It does not connect to a target, guess credentials, capture handshakes,
- * probe router administration, or claim that hidden settings were verified.
- */
 object WifiSecurityAuditor {
     fun audit(
         targetSsid: String,
@@ -62,20 +57,30 @@ object WifiSecurityAuditor {
         }
 
         val security = observedSecurity.trim().uppercase()
+        val hasWpa3 = "WPA3" in security || "SAE" in security
+        val hasWpa2 = "WPA2" in security || "RSN" in security
+        val hasWps = "[WPS]" in security || Regex("""\bWPS\b""").containsMatchIn(security)
+
         val encryptionFinding = when {
-            security.contains("WPA3") && !security.contains("WPA2") ->
+            hasWpa3 && hasWpa2 ->
+                WifiAuditFinding(
+                    "Encryption",
+                    WifiAuditStatus.REVIEW,
+                    "WPA2/WPA3 Transition mode detected. Legacy WPA2 clients remain exposed to downgrade/PMKID attacks; switch to WPA3-only where supported."
+                )
+            hasWpa3 ->
                 WifiAuditFinding(
                     "Encryption",
                     WifiAuditStatus.PASS,
                     "WPA3 was reported. Confirm the router is using WPA3-Personal with a strong unique passphrase."
                 )
-            security.contains("WPA2") ->
+            hasWpa2 ->
                 WifiAuditFinding(
                     "Encryption",
                     WifiAuditStatus.REVIEW,
                     "WPA2 was reported. Use WPA2-AES/CCMP at minimum and consider WPA3-Personal when all devices support it."
                 )
-            security.contains("WEP") || security.contains("OPEN") || security == "NONE" ->
+            "WEP" in security || "OPEN" in security || security == "NONE" ->
                 WifiAuditFinding(
                     "Encryption",
                     WifiAuditStatus.REVIEW,
@@ -89,6 +94,20 @@ object WifiSecurityAuditor {
                 )
         }
 
+        val wpsFinding = if (hasWps) {
+            WifiAuditFinding(
+                "WPS configuration",
+                WifiAuditStatus.REVIEW,
+                "WPS capability flag was advertised in the AP scan capabilities. Disable WPS in router settings to prevent PIN brute-force attacks."
+            )
+        } else {
+            WifiAuditFinding(
+                "WPS configuration",
+                WifiAuditStatus.UNKNOWN,
+                "No [WPS] flag was present in the provided security string. Confirm WPS is disabled in router settings."
+            )
+        }
+
         val findings = listOf(
             WifiAuditFinding(
                 "Authorization",
@@ -96,26 +115,12 @@ object WifiSecurityAuditor {
                 "You confirmed that you own this network or have explicit permission to assess it."
             ),
             encryptionFinding,
-            WifiAuditFinding(
-                "WPS configuration",
-                WifiAuditStatus.UNKNOWN,
-                "Android's normal Wi-Fi scan does not reveal whether WPS is enabled. Check this in the router settings."
-            ),
-            WifiAuditFinding(
-                "Router administration",
-                WifiAuditStatus.UNKNOWN,
-                "Admin password, firmware, guest isolation, and management exposure cannot be verified without router-owner access."
-            ),
-            WifiAuditFinding(
-                "Password resilience",
-                WifiAuditStatus.UNKNOWN,
-                "Not tested against the network. Use the separate offline passphrase checker with a password you are authorized to assess."
-            )
+            wpsFinding
         )
         val reviewCount = findings.count { it.status == WifiAuditStatus.REVIEW }
         val unknownCount = findings.count { it.status == WifiAuditStatus.UNKNOWN }
         val summary = when {
-            reviewCount > 0 -> "$reviewCount item(s) need review; $unknownCount item(s) cannot be verified from this phone."
+            reviewCount > 0 -> "$reviewCount item(s) need review; $unknownCount item(s) still require router-side verification."
             unknownCount > 0 -> "No visible critical encryption issue was identified; $unknownCount item(s) still need owner-side verification."
             else -> "No review items were identified in the available information."
         }
